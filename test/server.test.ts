@@ -6,7 +6,7 @@ import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
 import {
   DEFAULT_LOGS_QUESTION, DEFAULT_QUESTION, MAX_RANGE_SECONDS, buildAgentPrompt, buildLogsPrompt, buildQueryTranslationPrompt,
-  cleanTraceId, envNames, graylogBaseUrls, graylogPermalink, formatRange, httpInfo, parseQueryJson, parseSearch, renderTemplate, resolveTarget,
+  cleanTraceId, describeWindow, directQuery, localIso, promptTraceId, traceWindow, windowAroundLogs, envNames, graylogBaseUrls, graylogPermalink, formatRange, httpInfo, parseQueryJson, parseSearch, renderTemplate, resolveTarget,
 } from "../lib/graylog";
 import { formatDuration, jaegerMcpUrls, jaegerTraceUrl, parseOperations, parseServices, parseTraces } from "../lib/jaeger";
 import { startFakeJaeger } from "./fake-jaeger";
@@ -19,7 +19,7 @@ afterEach(async () => {
   while (disposers.length) await disposers.pop()!();
 });
 
-async function setup(extraSettings: Record<string, string> = {}) {
+async function setup(extraSettings: Record<string, string> = {}, fakeEnv: Record<string, string> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "bb-graylog-"));
   const log = join(dir, "calls.jsonl");
   const config = join(dir, "claude.json");
@@ -29,7 +29,7 @@ async function setup(extraSettings: Record<string, string> = {}) {
     mcpServers: {
       graylog: {
         type: "stdio", command: process.execPath,
-        args: [resolve(__dirname, "fake-mcp.mjs")], env: { FAKE_MCP_LOG: log },
+        args: [resolve(__dirname, "fake-mcp.mjs")], env: { FAKE_MCP_LOG: log, ...fakeEnv },
       },
     },
   }));
@@ -88,17 +88,53 @@ async function setup(extraSettings: Record<string, string> = {}) {
 
 describe("lib/graylog query translation", () => {
   it("parses the helper answer", () => {
-    expect(parseQueryJson('{"query":"LogLevel:Error","range_seconds":3600}')).toEqual({ query: "LogLevel:Error", rangeSeconds: 3600 });
-    expect(parseQueryJson('ok\n```json\n{"query": "*", "range_seconds": "900"}\n```')).toEqual({ query: "*", rangeSeconds: 900 });
+    expect(parseQueryJson('{"query":"LogLevel:Error","range_seconds":3600}')).toEqual({ query: "LogLevel:Error", rangeSeconds: 3600, from: "", to: "" });
+    expect(parseQueryJson('ok\n```json\n{"query": "*", "range_seconds": "900"}\n```')).toEqual({ query: "*", rangeSeconds: 900, from: "", to: "" });
     expect(parseQueryJson('{"query":"*","range_seconds":99999999}').rangeSeconds).toBe(MAX_RANGE_SECONDS);
     expect(() => parseQueryJson("нет")).toThrow(/не вернул запрос/);
     expect(() => parseQueryJson('{"query":""}')).toThrow();
+  });
+  it("parses an absolute interval from the helper answer", () => {
+    expect(parseQueryJson('{"query":"*","range_seconds":3600,"from":"2026-11-25T14:00:00+03:00","to":"2026-11-25T15:00:00+03:00"}'))
+      .toEqual({ query: "*", rangeSeconds: 3600, from: "2026-11-25T11:00:00.000Z", to: "2026-11-25T12:00:00.000Z" });
+    const now = Date.parse("2026-11-26T12:00:00Z");
+    expect(parseQueryJson('{"query":"*","range_seconds":60,"from":"2026-11-26T11:00:00Z"}', now))
+      .toMatchObject({ from: "2026-11-26T11:00:00.000Z", to: "2026-11-26T12:00:00.000Z", rangeSeconds: 3600 });
+    // Негодный или перевёрнутый интервал — остаётся относительный.
+    expect(parseQueryJson('{"query":"*","range_seconds":60,"from":"вчера"}')).toMatchObject({ from: "", rangeSeconds: 60 });
+    expect(parseQueryJson('{"query":"*","range_seconds":60,"from":"2026-11-26T12:00:00Z","to":"2026-11-26T11:00:00Z"}')).toMatchObject({ from: "" });
+    const prompt = buildQueryTranslationPrompt(resolveTarget("dev"), "вчера с 14 до 15", new Date("2026-11-26T12:00:00Z"));
+    expect(prompt).toContain(`Текущее время: ${localIso(new Date("2026-11-26T12:00:00Z"))}`);
+    expect(prompt).toContain('"from"');
+    expect(localIso(new Date("2026-11-26T12:00:00Z"))).toMatch(/^2026-11-2\dT\d\d:00:00[+-]\d\d:\d\d$/);
+  });
+  it("recognizes TraceIds and ready Graylog queries without the agent", () => {
+    expect(promptTraceId(" 4bf92f3577b34da6a3ce929d0e0e4736 ")).toBe("4bf92f3577b34da6a3ce929d0e0e4736");
+    expect(promptTraceId("ошибки 4bf92f3577b34da6a3ce929d0e0e4736")).toBeNull();
+    expect(directQuery("LogLevel:Error AND service_name:*Api*")).toEqual({ query: "LogLevel:Error AND service_name:*Api*", rangeSeconds: 3600, from: "", to: "" });
+    expect(directQuery("*")).not.toBeNull();
+    expect(directQuery("ошибки за час")).toBeNull();
+    expect(directQuery("LogLevel:Error за вчера")).toBeNull();
+    expect(directQuery("Error: timeout")).toBeNull();
+  });
+  it("builds trace windows", () => {
+    expect(traceWindow("2026-11-26T12:00:00Z", 2_000_000)).toEqual({
+      from: "2026-11-26T11:55:00.000Z", to: "2026-11-26T12:30:02.000Z", rangeSeconds: 2102,
+    });
+    expect(traceWindow("", 0)).toBeNull();
+    const rows = parseSearch(JSON.stringify({ total: 1, messages: [{ Timestamp: "2026-11-11T22:30:32.6317538Z" }] })).rows;
+    expect(windowAroundLogs(rows, Date.parse("2026-11-20T00:00:00Z"))).toMatchObject({
+      from: "2026-11-11T22:25:32.631Z", to: "2026-11-20T00:00:00.000Z",
+    });
+    expect(windowAroundLogs([], 0)).toBeNull();
+    expect(describeWindow({ rangeSeconds: 3600, from: "", to: "" })).toBe("последние час");
+    expect(describeWindow({ rangeSeconds: 3600, from: "2026-11-26T12:00:00Z", to: "2026-11-26T13:00:00Z" })).toContain(" – ");
   });
   it("formats ranges and builds the logs prompt for a query search", () => {
     expect(formatRange(3600)).toBe("час");
     expect(formatRange(900)).toBe("15 мин");
     expect(formatRange(172800)).toBe("2 дн.");
-    const text = buildLogsPrompt(resolveTarget("dev"), { kind: "query", query: "LogLevel:Error", rangeSeconds: 3600, prompt: "ошибки" }, "",
+    const text = buildLogsPrompt(resolveTarget("dev"), { kind: "query", query: "LogLevel:Error", rangeSeconds: 3600, from: "", to: "", prompt: "ошибки" }, "",
       parseSearch(JSON.stringify({ total: 0, messages: [] })));
     expect(text).toContain("Запрос: LogLevel:Error. Интервал: последние час");
     expect(text.endsWith(DEFAULT_LOGS_QUESTION)).toBe(true);
@@ -351,9 +387,12 @@ describe("server rpc via MCP", () => {
     expect(spawned).toHaveLength(0);
     expect(out.result.total).toBe(1);
     expect(out.session).toMatchObject({
-      env: "dev", mode: "trace", traceId: "abc", query: 'TraceId:"abc"', rangeSeconds: 604800,
+      env: "dev", mode: "trace", traceId: "abc", query: 'TraceId:"abc"',
       total: 1, title: "dev: abc", threadId: null,
+      // Ручной TraceId ищется за 7 дней, а для повторов фиксируется окно вокруг найденных логов.
+      from: "2026-11-11T22:25:32.631Z",
     });
+    expect(out.session.to).not.toBe("");
     const list = await harness.behavior.callRpc("sessions", null) as { sessions: Array<{ id: string }> };
     expect(list.sessions.map((s) => s.id)).toEqual([out.session.id]);
   }, 30_000);
@@ -473,6 +512,80 @@ describe("server rpc via MCP", () => {
     await harness.behavior.callRpc("runSearch", { env: "dev", traceId: "b" });
     expect(await harness.behavior.callRpc("clearSessions", null)).toEqual({ removed: 2 });
     expect((await harness.behavior.callRpc("sessions", null) as { sessions: unknown[] }).sessions).toEqual([]);
+  }, 30_000);
+
+  it("runSearch for a trace picked in Jaeger searches around the trace time; refresh reuses the window", async () => {
+    const { harness, calls } = await setup();
+    const out = await harness.behavior.callRpc("runSearch", {
+      env: "dev", traceId: "abc", method: "GET /x", traceStart: "2026-11-11T22:30:00Z", traceDurationUs: 1_000_000,
+    }) as { session: { id: string; from: string; to: string } };
+    expect(out.session).toMatchObject({ from: "2026-11-11T22:25:00.000Z", to: "2026-11-11T23:00:01.000Z" });
+    const first = calls().filter((c) => c.tool === "search_messages");
+    expect(first).toHaveLength(1);
+    expect(first[0]?.args).toMatchObject({ from: "2026-11-11T22:25:00.000Z", to: "2026-11-11T23:00:01.000Z" });
+    expect(first[0]?.args.range_seconds).toBeUndefined();
+    await harness.behavior.callRpc("refreshSession", { id: out.session.id });
+    const again = calls().filter((c) => c.tool === "search_messages");
+    expect(again.at(-1)?.args).toMatchObject({ from: "2026-11-11T22:25:00.000Z", to: "2026-11-11T23:00:01.000Z" });
+  }, 30_000);
+
+  it("pages through results and counts errors over all matches", async () => {
+    const { harness, calls } = await setup({}, { FAKE_MCP_TOTAL: "1500", FAKE_MCP_MAX_LIMIT: "100" });
+    const out = await harness.behavior.callRpc("runSearch", { env: "dev", traceId: "abc" }) as {
+      session: { errors: number }; result: { total: number; rows: Array<{ id: string }>; errors: number };
+    };
+    expect(out.result.total).toBe(1500);
+    expect(out.result.rows).toHaveLength(1000);
+    expect(new Set(out.result.rows.map((r) => r.id)).size).toBe(1000);
+    expect(out.result.rows[0]?.id).toBe("m0");
+    expect(out.result.errors).toBe(150);
+    expect(out.session.errors).toBe(150);
+    const searches = calls().filter((c) => c.tool === "search_messages");
+    expect(searches.some((c) => String(c.args.query).includes("LogLevel:(Error OR Critical OR Fatal)"))).toBe(true);
+    expect(Math.max(...searches.map((c) => Number(c.args.offset ?? 0)))).toBe(900);
+  }, 30_000);
+
+  it("runSearch by prompt keeps newest pages but shows them by time", async () => {
+    const { harness } = await setup({}, { FAKE_MCP_TOTAL: "450" });
+    const out = await harness.behavior.callRpc("runSearch", { env: "dev", prompt: "LogLevel:*" }) as {
+      result: { rows: Array<{ id: string }>; errors: number };
+    };
+    expect(out.result.rows).toHaveLength(450);
+    expect(out.result.rows[0]?.id).toBe("m0");
+    expect(out.result.rows.at(-1)?.id).toBe("m449");
+    expect(out.result.errors).toBe(45);
+  }, 30_000);
+
+  it("runSearch uses a ready Graylog query or a TraceId prompt without the helper agent", async () => {
+    const { harness, spawned, calls } = await setup();
+    const direct = await harness.behavior.callRpc("runSearch", { env: "dev", prompt: "LogLevel:Error AND service_name:*Api*" }) as {
+      session: Record<string, unknown> };
+    expect(direct.session).toMatchObject({ mode: "prompt", query: "LogLevel:Error AND service_name:*Api*", rangeSeconds: 3600 });
+    const trace = await harness.behavior.callRpc("runSearch", { env: "dev", prompt: "4bf92f3577b34da6a3ce929d0e0e4736" }) as {
+      session: Record<string, unknown> };
+    expect(trace.session).toMatchObject({ mode: "trace", traceId: "4bf92f3577b34da6a3ce929d0e0e4736" });
+    expect(spawned).toHaveLength(0);
+    expect(calls().at(-1)?.args.query).toBe('TraceId:"4bf92f3577b34da6a3ce929d0e0e4736"');
+  }, 30_000);
+
+  it("runSearch caches the translation of the same prompt", async () => {
+    const { harness, spawned } = await setup();
+    await harness.behavior.callRpc("runSearch", { env: "dev", prompt: "ошибки за час" });
+    await harness.behavior.callRpc("runSearch", { env: "dev", prompt: "ошибки за час" });
+    expect(spawned).toHaveLength(1);
+    await harness.behavior.callRpc("runSearch", { env: "prod", prompt: "ошибки за час" });
+    expect(spawned).toHaveLength(2);
+  }, 30_000);
+
+  it("runSearch by prompt passes an absolute interval from the helper to Graylog", async () => {
+    const { harness, calls, setHelperOutput } = await setup();
+    setHelperOutput('{"query":"LogLevel:Error","range_seconds":3600,"from":"2026-11-25T11:00:00Z","to":"2026-11-25T12:00:00Z"}');
+    const out = await harness.behavior.callRpc("runSearch", { env: "dev", prompt: "ошибки вчера с 14 до 15" }) as {
+      session: Record<string, unknown> };
+    expect(out.session).toMatchObject({ from: "2026-11-25T11:00:00.000Z", to: "2026-11-25T12:00:00.000Z" });
+    const search = calls().find((c) => c.tool === "search_messages");
+    expect(search?.args).toMatchObject({ from: "2026-11-25T11:00:00.000Z", to: "2026-11-25T12:00:00.000Z" });
+    expect(search?.args.range_seconds).toBeUndefined();
   }, 30_000);
 
   it("askAgent with an empty question uses the default task", async () => {

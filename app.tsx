@@ -15,7 +15,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { LogRow, rpcContract, SearchResult, Session } from "./server";
-import { formatRange, type HttpInfo } from "./lib/graylog";
+import { describeWindow, type HttpInfo } from "./lib/graylog";
 import {
   formatMs,
   formatSize,
@@ -154,14 +154,14 @@ function errorColor(hasErrors: boolean): string {
   return hasErrors ? "text-destructive" : "text-emerald-600 dark:text-emerald-400";
 }
 
-/** Поиск трейсов в Jaeger окружения env; onPick получает выбранный trace_id. */
+/** Поиск трейсов в Jaeger окружения env; onPick получает выбранный трейс. */
 function JaegerPicker({
   env,
   onPick,
   picked,
 }: {
   env: string;
-  onPick: (traceId: string, method: string) => void;
+  onPick: (trace: TraceSummary) => void;
   picked: string;
 }) {
   const rpc = useRpc<typeof rpcContract>();
@@ -387,7 +387,7 @@ function JaegerPicker({
                 <button
                   type="button"
                   title="Подставить TraceId"
-                  onClick={() => onPick(trace.traceId, trace.rootSpanName)}
+                  onClick={() => onPick(trace)}
                   className="flex min-w-0 flex-1 flex-col gap-0.5 px-3 py-2 text-left text-xs hover:bg-accent"
                 >
                   <span className="flex flex-wrap items-center gap-x-2 text-sm">
@@ -681,6 +681,8 @@ function LogLine({ row, startMs }: { row: LogRow; startMs: number | null }) {
 function LogPreview({ result }: { result: SearchResult }) {
   const { rows, total } = result;
   const summary = summarize(rows, total);
+  // Ошибки по всем найденным сообщениям, если загружены не все (сервер считает их отдельно).
+  const errors = result.errors ?? summary.errors;
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap gap-2 text-xs">
@@ -691,10 +693,10 @@ function LogPreview({ result }: { result: SearchResult }) {
         <span
           className={cn(
             "rounded-md px-2 py-1",
-            summary.errors > 0 ? "bg-destructive/15 text-destructive" : "bg-muted",
+            errors > 0 ? "bg-destructive/15 text-destructive" : "bg-muted",
           )}
         >
-          Ошибок <b>{summary.errors}</b>
+          Ошибок <b>{errors}</b>
         </span>
         <span
           className={cn(
@@ -747,8 +749,8 @@ function SearchForm({ onFound }: { onFound: (found: Found) => void }) {
   const { envs, error: envError, reload } = useEnvs();
   const [env, setEnv] = useState(() => loadLastSearch().env);
   const [traceId, setTraceId] = useState("");
-  // Метод выбранного в Jaeger трейса; ручной ввод TraceId его сбрасывает.
-  const [method, setMethod] = useState("");
+  // Выбранный в Jaeger трейс (метод и время для поиска логов); ручной ввод TraceId его сбрасывает.
+  const [pickedTrace, setPickedTrace] = useState<TraceSummary | null>(null);
   const [prompt, setPrompt] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -772,7 +774,13 @@ function SearchForm({ onFound }: { onFound: (found: Found) => void }) {
       const found = await rpc.call("runSearch", {
         env,
         traceId: traceId.trim(),
-        method: hasTrace ? method : "",
+        ...(hasTrace && pickedTrace !== null && pickedTrace.traceId === traceId.trim()
+          ? {
+              method: pickedTrace.rootSpanName,
+              traceStart: pickedTrace.startTime,
+              traceDurationUs: pickedTrace.durationUs,
+            }
+          : {}),
         prompt: hasTrace ? "" : prompt.trim(),
         ...(execution ? { execution } : {}),
       });
@@ -784,9 +792,9 @@ function SearchForm({ onFound }: { onFound: (found: Found) => void }) {
     }
   };
 
-  const pickTrace = (picked: string, pickedMethod: string) => {
-    setTraceId(picked);
-    setMethod(pickedMethod);
+  const pickTrace = (picked: TraceSummary) => {
+    setTraceId(picked.traceId);
+    setPickedTrace(picked);
     toast.success("TraceId подставлен.");
   };
 
@@ -825,7 +833,7 @@ function SearchForm({ onFound }: { onFound: (found: Found) => void }) {
           value={traceId}
           onChange={(event) => {
             setTraceId(event.target.value);
-            setMethod("");
+            setPickedTrace(null);
           }}
           placeholder="4bf92f3577b34da6a3ce929d0e0e4736"
           className="font-mono placeholder:text-muted-foreground/50"
@@ -1257,7 +1265,7 @@ function SessionView({
           onClick={() => void copy(session.mode === "trace" && session.traceId ? session.traceId : session.query)}
           className="self-start break-all text-left font-mono text-xs text-muted-foreground hover:text-foreground"
         >
-          {session.query} · последние {formatRange(session.rangeSeconds)}
+          {session.query} · {describeWindow(session)}
         </button>
         {error === null ? null : (
           <p role="alert" className="text-xs text-destructive">
@@ -1296,8 +1304,6 @@ function SessionView({
   );
 }
 
-const SESSIONS_REFRESH_MS = 15_000;
-
 function useSessions() {
   const rpc = useRpc<typeof rpcContract>();
   const [sessions, setSessions] = useState<Session[] | null>(null);
@@ -1311,10 +1317,19 @@ function useSessions() {
       (cause) => setError(errorText(cause)),
     );
   }, [rpc]);
+  // Действия в этой панели сами вызывают reload; изменения из других окон подхватываются,
+  // когда панель снова становится видимой, — без постоянного опроса.
   useEffect(() => {
     reload();
-    const timer = setInterval(reload, SESSIONS_REFRESH_MS);
-    return () => clearInterval(timer);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") reload();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+    };
   }, [reload]);
   return { sessions, error, reload, setSessions };
 }

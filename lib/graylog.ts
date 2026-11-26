@@ -83,6 +83,8 @@ export type LogRow = z.infer<typeof logRowSchema>;
 export const searchResultSchema = z.object({
   total: z.number(),
   rows: z.array(logRowSchema),
+  /** Число сообщений с ошибками среди всех найденных (отдельный подсчёт в Graylog); нет — считать по rows. */
+  errors: z.number().optional(),
 });
 export type SearchResult = z.infer<typeof searchResultSchema>;
 
@@ -211,10 +213,74 @@ function clip(text: string): string {
     : text;
 }
 
+/**
+ * Интервал поиска: абсолютный from/to (ISO), если задан, иначе rangeSeconds от текущего момента.
+ * rangeSeconds у абсолютного интервала — его длина.
+ */
+export type TimeWindow = { rangeSeconds: number; from: string; to: string };
+
+export function relativeWindow(rangeSeconds: number): TimeWindow {
+  return { rangeSeconds, from: "", to: "" };
+}
+
+export function absoluteWindow(fromMs: number, toMs: number): TimeWindow {
+  return {
+    rangeSeconds: Math.max(1, Math.ceil((toMs - fromMs) / 1000)),
+    from: new Date(fromMs).toISOString(),
+    to: new Date(toMs).toISOString(),
+  };
+}
+
+/** Аргументы времени для search_messages. */
+export function windowArgs(window: TimeWindow): Record<string, unknown> {
+  return window.from !== ""
+    ? { from: window.from, to: window.to }
+    : { range_seconds: window.rangeSeconds };
+}
+
+const MINUTE_MS = 60_000;
+/** Запас окна вокруг трейса: логи пишутся чуть раньше корневого спана и после него. */
+export const TRACE_WINDOW_BEFORE_MS = 5 * MINUTE_MS;
+export const TRACE_WINDOW_AFTER_MS = 30 * MINUTE_MS;
+
+/** Окно поиска логов трейса по его началу и длительности из Jaeger; null — время неизвестно. */
+export function traceWindow(startTime: string, durationUs: number): TimeWindow | null {
+  const start = Date.parse(startTime);
+  if (Number.isNaN(start)) return null;
+  const end = start + Math.max(0, durationUs) / 1000;
+  return absoluteWindow(start - TRACE_WINDOW_BEFORE_MS, end + TRACE_WINDOW_AFTER_MS);
+}
+
+/**
+ * Окно для повторного поиска логов трейса по найденным сообщениям: от первого сообщения
+ * (с запасом) до момента поиска; null — времени у сообщений нет.
+ */
+export function windowAroundLogs(rows: LogRow[], untilMs: number): TimeWindow | null {
+  const times = rows.map((row) => Date.parse(row.time)).filter((t) => !Number.isNaN(t));
+  if (times.length === 0) return null;
+  const first = Math.min(...times);
+  const last = Math.max(...times);
+  return absoluteWindow(first - TRACE_WINDOW_BEFORE_MS, Math.max(untilMs, last + MINUTE_MS));
+}
+
+function shortTime(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime())
+    ? iso
+    : d.toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+/** Интервал для людей: «последние час» или «26.11, 14:00 – 26.11, 15:00». */
+export function describeWindow(window: TimeWindow): string {
+  return window.from !== ""
+    ? `${shortTime(window.from)} – ${shortTime(window.to)}`
+    : `последние ${formatRange(window.rangeSeconds)}`;
+}
+
 /** Как были найдены логи: по TraceId или по запросу Graylog за интервал. */
 export type LogSource =
   | { kind: "trace"; traceId: string }
-  | { kind: "query"; query: string; rangeSeconds: number; prompt: string };
+  | ({ kind: "query"; query: string; prompt: string } & TimeWindow);
 
 export function buildAgentPrompt(
   target: Target,
@@ -236,7 +302,7 @@ export function buildLogsPrompt(
   const header =
     source.kind === "trace"
       ? `TraceId: ${source.traceId}. Запрос: TraceId:"${source.traceId}". Найдено: ${result.total}.`
-      : `Поиск: «${source.prompt}». Запрос: ${source.query}. Интервал: последние ${formatRange(source.rangeSeconds)}. Найдено: ${result.total}.`;
+      : `Поиск: «${source.prompt}». Запрос: ${source.query}. Интервал: ${source.from !== "" ? `${source.from} – ${source.to}` : `последние ${formatRange(source.rangeSeconds)}`}. Найдено: ${result.total}.`;
   const fallback = source.kind === "trace" ? DEFAULT_QUESTION : DEFAULT_LOGS_QUESTION;
   const lines: string[] = [];
   let used = 0;
@@ -287,17 +353,27 @@ export function formatRange(seconds: number): string {
 /** Предел интервала поиска по промту — 30 дней. */
 export const MAX_RANGE_SECONDS = 30 * 86_400;
 
+/** Местное время с часовым поясом: 2026-11-26T15:04:05+03:00. */
+export function localIso(date: Date): string {
+  const offset = -date.getTimezoneOffset();
+  const pad = (n: number) => String(Math.floor(Math.abs(n))).padStart(2, "0");
+  const local = new Date(date.getTime() + offset * MINUTE_MS).toISOString().slice(0, 19);
+  return `${local}${offset >= 0 ? "+" : "-"}${pad(offset / 60)}:${pad(offset % 60)}`;
+}
+
 /** Задание служебному агенту: перевести фразу в запрос Graylog, ничего не анализируя. */
-export function buildQueryTranslationPrompt(target: Target, prompt: string): string {
+export function buildQueryTranslationPrompt(target: Target, prompt: string, now = new Date()): string {
   return [
     "Переведи просьбу пользователя в запрос поиска Graylog. Ничего не ищи, инструменты не вызывай, логи не анализируй.",
     `Окружение: ${target.env}. Стрим окружения плагин подставит сам — в запрос его не включай.`,
+    `Текущее время: ${localIso(now)}.`,
     "",
     "Поля сообщений: LogLevel (Information, Warning, Error, Critical, Debug), service_name (например LMS.Platform.Services.Clients.RestApi), Message, Exception, TraceId.",
     "Синтаксис — Lucene, как в Graylog: LogLevel:Error, service_name:*Clients*, Message:\"timeout\", AND / OR / NOT, скобки. Все сообщения — *.",
     "range_seconds — интервал от текущего момента в секундах (час — 3600, сутки — 86400). Если интервал не указан, бери 3600. Не больше 2592000.",
+    'Если просьба называет конкретное время («вчера с 14 до 15», «12 ноября»), добавь "from" и "to" — ISO 8601 с часовым поясом, как у текущего времени; range_seconds тогда — длина этого интервала.',
     "",
-    'Ответь ровно одной строкой JSON без пояснений: {"query": "...", "range_seconds": N}',
+    'Ответь ровно одной строкой JSON без пояснений: {"query": "...", "range_seconds": N} или {"query": "...", "range_seconds": N, "from": "...", "to": "..."}',
     "",
     "Просьба пользователя:",
     prompt.trim(),
@@ -305,16 +381,49 @@ export function buildQueryTranslationPrompt(target: Target, prompt: string): str
 }
 
 /** Ответ служебного агента → запрос и интервал. JSON может быть в ``` или с текстом вокруг. */
-export function parseQueryJson(text: string): { query: string; rangeSeconds: number } {
+export function parseQueryJson(text: string, nowMs = Date.now()): TranslatedQuery {
   const match = /\{[\s\S]*\}/.exec(text);
   if (!match) throw new Error(`Агент не вернул запрос Graylog: ${text.slice(0, 200)}`);
   const parsed = z
-    .object({ query: z.string().trim().min(1), range_seconds: z.coerce.number().int().positive() })
+    .object({
+      query: z.string().trim().min(1),
+      range_seconds: z.coerce.number().int().positive(),
+      from: z.string().optional(),
+      to: z.string().optional(),
+    })
     .parse(JSON.parse(match[0]));
-  return {
-    query: parsed.query,
-    rangeSeconds: Math.min(parsed.range_seconds, MAX_RANGE_SECONDS),
-  };
+  const fromMs = parsed.from ? Date.parse(parsed.from) : Number.NaN;
+  if (!Number.isNaN(fromMs)) {
+    const toParsed = parsed.to ? Date.parse(parsed.to) : Number.NaN;
+    const toMs = Number.isNaN(toParsed) ? nowMs : toParsed;
+    if (fromMs < toMs) {
+      const from = Math.max(fromMs, toMs - MAX_RANGE_SECONDS * 1000);
+      return { query: parsed.query, ...absoluteWindow(from, toMs) };
+    }
+  }
+  return { query: parsed.query, ...relativeWindow(Math.min(parsed.range_seconds, MAX_RANGE_SECONDS)) };
+}
+
+export type TranslatedQuery = { query: string } & TimeWindow;
+
+/** Интервал по умолчанию для запроса, введённого прямо на языке Graylog. */
+export const DEFAULT_QUERY_RANGE_SECONDS = 3600;
+
+/** TraceId, если промт — это он сам (16 или 32 hex-символа); иначе null. */
+export function promptTraceId(prompt: string): string | null {
+  const value = prompt.trim().replace(/^["']|["']$/g, "");
+  return /^(?:[0-9a-f]{16}|[0-9a-f]{32})$/i.test(value) ? value : null;
+}
+
+/**
+ * Промт, уже записанный запросом Graylog (только ASCII и есть «поле:значение», например
+ * «LogLevel:Error AND service_name:*Api*»), переводить агентом не нужно. null — нужен агент.
+ */
+export function directQuery(prompt: string): TranslatedQuery | null {
+  const query = prompt.trim();
+  const isQuery =
+    query === "*" || (/^[\x20-\x7E]+$/.test(query) && /(?:^|[\s(])[A-Za-z_][\w.]*:[^\s)]/.test(query));
+  return isQuery ? { query, ...relativeWindow(DEFAULT_QUERY_RANGE_SECONDS) } : null;
 }
 
 /** Короткий заголовок треда из промта. */

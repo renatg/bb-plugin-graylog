@@ -26,6 +26,14 @@ import { summarize } from "./lib/logview";
 import {
   buildLogsPrompt,
   buildQueryTranslationPrompt,
+  directQuery,
+  promptTraceId,
+  relativeWindow,
+  type TimeWindow,
+  traceWindow,
+  type TranslatedQuery,
+  windowAroundLogs,
+  windowArgs,
   type LogSource,
   parseQueryJson,
   cleanTraceId,
@@ -62,7 +70,7 @@ const executionSchema = z.object({
 export type Execution = z.infer<typeof executionSchema>;
 
 function countErrors(result: SearchResult): number {
-  return summarize(result.rows, result.total).errors;
+  return result.errors ?? summarize(result.rows, result.total).errors;
 }
 
 /** Время первого сообщения; строки результата идут по времени. */
@@ -87,6 +95,9 @@ const sessionSchema = z.object({
   prompt: z.string(),
   query: z.string(),
   rangeSeconds: z.number(),
+  /** Абсолютный интервал поиска (ISO); пусто — rangeSeconds от текущего момента. */
+  from: z.string().default(""),
+  to: z.string().default(""),
   total: z.number(),
   /** Число сообщений с ошибками среди загруженных; null — не считалось (старые записи). */
   errors: z.number().nullable().default(null),
@@ -145,6 +156,9 @@ export const rpcContract = defineRpcContract({
         env: z.string().min(1),
         traceId: z.string().trim().max(200).default(""),
         method: z.string().trim().max(500).default(""),
+        /** Начало и длительность трейса из Jaeger: логи ищутся в окне вокруг них, а не за 7 дней. */
+        traceStart: z.string().trim().max(100).default(""),
+        traceDurationUs: z.number().nonnegative().default(0),
         prompt: z.string().trim().max(5_000).default(""),
         execution: executionSchema.optional(),
       })
@@ -316,9 +330,19 @@ function mcpConnection(
 }
 
 const SEARCH_RANGE_SECONDS = 7 * 24 * 3600;
-const SEARCH_LIMIT = 200;
-/** Сколько ждать служебного агента, переводящего промт в запрос. */
-const TRANSLATE_TIMEOUT_MS = 180_000;
+/** Размер страницы search_messages. */
+const SEARCH_PAGE = 200;
+/** Сколько сообщений догружать страницами самое большее. */
+const SEARCH_MAX_ROWS = 1000;
+/** Уровни, которые считаются ошибками (как levelKind в lib/logview). */
+const ERROR_LEVELS_QUERY = "LogLevel:(Error OR Critical OR Fatal)";
+/** Сколько ждать служебного агента, переводящего промт в запрос, и его повторного ответа. */
+const TRANSLATE_TIMEOUT_MS = 90_000;
+const TRANSLATE_RETRY_TIMEOUT_MS = 30_000;
+/** Сколько помнить перевод одинакового промта. */
+const TRANSLATE_CACHE_MS = 10 * 60_000;
+/** Как часто удалять просроченные логи из базы. */
+const PURGE_INTERVAL_MS = 3600_000;
 /** Повторная просьба, если служебный агент ответил не JSON. */
 const QUERY_RETRY_TEXT =
   'Ответь только одной строкой JSON вида {"query": "...", "range_seconds": N} — без пояснений.';
@@ -334,6 +358,12 @@ export const DEFAULT_EXECUTION = {
   model: "finbeat/qwen3.8-27b-fp8",
   reasoningLevel: "default",
 } as const;
+
+const traceQuery = (traceId: string) => `TraceId:"${traceId}"`;
+
+function sessionWindow(session: Session): TimeWindow {
+  return { rangeSeconds: session.rangeSeconds, from: session.from, to: session.to };
+}
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
@@ -428,57 +458,118 @@ export default async function plugin(bb: BbPluginApi) {
     return envNames(names);
   }
 
-  /** Логи окружения по запросу Graylog за интервал; строки по времени. */
+  /**
+   * Логи окружения по запросу Graylog за интервал; строки по времени. Догружает страницы
+   * до SEARCH_MAX_ROWS, а ошибки, если загружено не всё, считает отдельным запросом.
+   */
   async function searchQuery(
     target: Target,
     query: string,
-    rangeSeconds: number,
+    window: TimeWindow,
     newestFirst = false,
   ): Promise<SearchResult> {
-    const args: Record<string, unknown> = {
+    const base: Record<string, unknown> = {
       instance: target.instance,
-      query,
-      range_seconds: rangeSeconds,
-      limit: SEARCH_LIMIT,
+      ...windowArgs(window),
       sort: newestFirst ? "desc" : "asc",
     };
-    if (target.stream) args.streams = [target.stream];
-    const parsed = parseSearch(await callTool("search_messages", args));
-    const base = baseUrls[target.instance.toLowerCase()];
-    const result = {
-      ...parsed,
-      rows: parsed.rows.map((row) => ({ ...row, permalink: graylogPermalink(base, row.index, row.id) })),
+    if (target.stream) base.streams = [target.stream];
+    const page = async (q: string, offset: number, limit: number) =>
+      parseSearch(await callTool("search_messages", { ...base, query: q, offset, limit }));
+
+    const first = await page(query, 0, SEARCH_PAGE);
+    const step = first.rows.length;
+    const want = Math.min(first.total, SEARCH_MAX_ROWS);
+    const offsets: number[] = [];
+    // Инстанс может урезать limit — шагаем по фактическому размеру первой страницы.
+    if (step > 0) for (let offset = step; offset < want; offset += step) offsets.push(offset);
+    const [rest, errorTotal] = await Promise.all([
+      Promise.all(offsets.map((offset) => page(query, offset, Math.min(step, want - offset)))),
+      first.total > step ? page(`(${query}) AND ${ERROR_LEVELS_QUERY}`, 0, 1).then((r) => r.total) : undefined,
+    ]);
+    // Между страницами могли прийти новые сообщения и сдвинуть offset — убираем повторы.
+    const seen = new Set<string>();
+    const rows = [first, ...rest]
+      .flatMap((r) => r.rows)
+      .filter((row) => {
+        if (row.id === "") return true;
+        const key = `${row.index}/${row.id}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    const baseUrl = baseUrls[target.instance.toLowerCase()];
+    const withLinks = rows.map((row) => ({ ...row, permalink: graylogPermalink(baseUrl, row.index, row.id) }));
+    const result: SearchResult = {
+      total: first.total,
+      // По промту берём самые свежие сообщения, но показываем их по времени.
+      rows: newestFirst ? withLinks.reverse() : withLinks,
     };
-    // По промту берём самые свежие сообщения, но показываем их по времени.
-    return newestFirst ? { ...result, rows: [...result.rows].reverse() } : result;
-  }
-
-  async function search(
-    env: string,
-    rawTraceId: string,
-  ): Promise<{ target: Target; traceId: string; result: SearchResult }> {
-    const traceId = cleanTraceId(rawTraceId);
-    if (!traceId) throw new Error("Пустой TraceId");
-    const target = resolveTarget(env);
-    const result = await searchQuery(target, `TraceId:"${traceId}"`, SEARCH_RANGE_SECONDS);
-    return { target, traceId, result };
-  }
-
-  /** Логи сессии по её сохранённому запросу. */
-  function sessionLogs(session: Session): Promise<SearchResult> {
-    return searchQuery(
-      resolveTarget(session.env),
-      session.query,
-      session.rangeSeconds,
-      session.mode === "prompt",
-    );
+    if (errorTotal !== undefined) result.errors = errorTotal;
+    return result;
   }
 
   /**
-   * Перевод фразы в запрос Graylog коротким служебным скрытым тредом агента:
-   * ждём ответа, читаем JSON и удаляем тред.
+   * Логи трейса. Известно время трейса (выбран в Jaeger) — ищем в окне вокруг него, иначе
+   * (или если в окне пусто) — за 7 дней. window — окно для повторных поисков этих логов.
    */
-  async function translatePrompt(target: Target, prompt: string, execution: Execution | undefined) {
+  async function search(
+    env: string,
+    rawTraceId: string,
+    hint: TimeWindow | null = null,
+  ): Promise<{ target: Target; traceId: string; result: SearchResult; window: TimeWindow }> {
+    const traceId = cleanTraceId(rawTraceId);
+    if (!traceId) throw new Error("Пустой TraceId");
+    const target = resolveTarget(env);
+    const query = traceQuery(traceId);
+    if (hint) {
+      const result = await searchQuery(target, query, hint);
+      if (result.rows.length > 0) return { target, traceId, result, window: hint };
+    }
+    const now = Date.now();
+    const result = await searchQuery(target, query, relativeWindow(SEARCH_RANGE_SECONDS));
+    // Логи трейса во времени не сдвигаются: фиксируем окно, чтобы «Обновить» не терял их через 7 дней.
+    const window = windowAroundLogs(result.rows, now) ?? relativeWindow(SEARCH_RANGE_SECONDS);
+    return { target, traceId, result, window };
+  }
+
+  /** Логи сессии по её сохранённому запросу и интервалу. */
+  function sessionLogs(session: Session): Promise<SearchResult> {
+    return searchQuery(resolveTarget(session.env), session.query, sessionWindow(session), session.mode === "prompt");
+  }
+
+  /** Недавние переводы промтов: одинаковая фраза не гоняет агента повторно. */
+  const translations = new Map<string, { at: number; value: TranslatedQuery }>();
+
+  /**
+   * Перевод фразы в запрос Graylog. Запрос, уже записанный на языке Graylog, берётся как есть;
+   * иначе — коротким служебным скрытым тредом агента (см. translateWithAgent).
+   */
+  async function translatePrompt(
+    target: Target,
+    prompt: string,
+    execution: Execution | undefined,
+  ): Promise<TranslatedQuery> {
+    const direct = directQuery(prompt);
+    if (direct) return direct;
+    const key = JSON.stringify([target.env, execution?.providerId ?? "", execution?.model ?? "", prompt]);
+    const now = Date.now();
+    for (const [cachedKey, cached] of translations) {
+      if (now - cached.at > TRANSLATE_CACHE_MS) translations.delete(cachedKey);
+    }
+    const cached = translations.get(key);
+    if (cached) return cached.value;
+    const value = await translateWithAgent(target, prompt, execution);
+    translations.set(key, { at: now, value });
+    return value;
+  }
+
+  /** Служебный скрытый тред: ждём ответа, читаем JSON и удаляем тред. */
+  async function translateWithAgent(
+    target: Target,
+    prompt: string,
+    execution: Execution | undefined,
+  ): Promise<TranslatedQuery> {
     const helper = await bb.sdk.threads.spawn({
       ...personalThread(),
       ...(execution ?? {}),
@@ -487,22 +578,22 @@ export default async function plugin(bb: BbPluginApi) {
       visibility: "hidden",
       pluginMetadata: { kind: HELPER_KIND },
     });
-    const answer = async () => {
-      await bb.sdk.threads.wait({ threadId: helper.id, status: "idle", timeoutMs: TRANSLATE_TIMEOUT_MS });
+    const answer = async (timeoutMs: number) => {
+      await bb.sdk.threads.wait({ threadId: helper.id, status: "idle", timeoutMs });
       return (await bb.sdk.threads.output({ threadId: helper.id })).output ?? "";
     };
     try {
-      const first = await answer();
+      const first = await answer(TRANSLATE_TIMEOUT_MS);
       try {
         return parseQueryJson(first);
       } catch {
-        // Модель ответила не по формату — одна повторная просьба.
+        // Модель ответила не по формату — одна короткая повторная просьба.
         await bb.sdk.threads.send({
           threadId: helper.id,
           mode: "start",
           input: [{ type: "text", text: QUERY_RETRY_TEXT, mentions: [] }],
         });
-        return parseQueryJson(await answer());
+        return parseQueryJson(await answer(TRANSLATE_RETRY_TIMEOUT_MS));
       }
     } finally {
       try {
@@ -526,27 +617,29 @@ export default async function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
   bb.storage.migrate(db, [
     "CREATE TABLE logs (session_id TEXT PRIMARY KEY, saved_at INTEGER NOT NULL, result TEXT NOT NULL)",
+    "CREATE INDEX logs_saved_at ON logs (saved_at)",
   ]);
 
+  const logsCutoff = () => Date.now() - LOGS_RETENTION_MS;
+
+  /** Удаляет просроченные логи; файл базы хост создаёт с incremental auto_vacuum. */
   function purgeExpiredLogs(): void {
-    const { changes } = db.prepare("DELETE FROM logs WHERE saved_at < ?").run(Date.now() - LOGS_RETENTION_MS);
+    const { changes } = db.prepare("DELETE FROM logs WHERE saved_at < ?").run(logsCutoff());
     if (changes > 0) db.pragma("incremental_vacuum");
   }
   /** Дописывает logTime старым записям, пока их логи ещё лежат в базе. */
   async function backfillLogTimes(): Promise<void> {
-    for (const session of await listSessions()) {
-      if (session.logTime !== "") continue;
-      const saved = readLogs(session.id);
-      const logTime = saved ? firstLogTime(saved) : "";
-      if (logTime !== "") await kv.set(sessionKey(session.id), { ...session, logTime });
-    }
+    const pending = (await listSessions()).filter((session) => session.logTime === "");
+    await Promise.all(
+      pending.map(async (session) => {
+        const saved = loadLogs(session.id);
+        const logTime = saved ? firstLogTime(saved) : "";
+        if (logTime !== "") await kv.set(sessionKey(session.id), { ...session, logTime });
+      }),
+    );
   }
-  // До очистки: у просроченных логов это последний шанс узнать их время.
-  await backfillLogTimes();
-  purgeExpiredLogs();
 
   function saveLogs(id: string, result: SearchResult): void {
-    purgeExpiredLogs();
     db.prepare("INSERT OR REPLACE INTO logs (session_id, saved_at, result) VALUES (?, ?, ?)").run(
       id,
       Date.now(),
@@ -554,15 +647,11 @@ export default async function plugin(bb: BbPluginApi) {
     );
   }
 
+  /** Сохранённые логи сессии, если они ещё не просрочены (поиск по ключу, без очистки таблицы). */
   function loadLogs(id: string): SearchResult | null {
-    purgeExpiredLogs();
-    return readLogs(id);
-  }
-
-  function readLogs(id: string): SearchResult | null {
-    const row = db.prepare("SELECT result FROM logs WHERE session_id = ?").get(id) as
-      | { result: string }
-      | undefined;
+    const row = db
+      .prepare("SELECT result FROM logs WHERE session_id = ? AND saved_at >= ?")
+      .get(id, logsCutoff()) as { result: string } | undefined;
     if (!row) return null;
     const parsed = searchResultSchema.safeParse(JSON.parse(row.result));
     return parsed.success ? parsed.data : null;
@@ -588,13 +677,27 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function listSessions(): Promise<Session[]> {
     const keys = await kv.list(SESSION_KEY_PREFIX);
+    const values = await Promise.all(keys.map((key) => kv.get(key)));
     const sessions: Session[] = [];
-    for (const key of keys) {
-      const parsed = sessionSchema.safeParse(await kv.get(key));
+    for (const value of values) {
+      const parsed = sessionSchema.safeParse(value);
       if (parsed.success) sessions.push(parsed.data);
     }
     return sessions.sort((a, b) => b.updatedAt - a.updatedAt);
   }
+
+  // До очистки: у просроченных логов это последний шанс узнать их время.
+  await backfillLogTimes();
+  purgeExpiredLogs();
+  // Очистка по таймеру, а не на каждое чтение: просроченное и так не читается (см. loadLogs).
+  const purgeTimer = setInterval(() => {
+    try {
+      purgeExpiredLogs();
+    } catch (err) {
+      bb.log.warn(`очистка логов не удалась: ${String(err)}`);
+    }
+  }, PURGE_INTERVAL_MS);
+  purgeTimer.unref?.();
 
   /** Удаляет сессию из истории и архивирует её тред агента; сбой архивации не мешает удалению. */
   async function removeSession(session: Session): Promise<void> {
@@ -661,22 +764,27 @@ export default async function plugin(bb: BbPluginApi) {
       if (errorsOnly) args.with_errors = true;
       return { traces: parseTraces(await jaeger(env).callTool("search_traces", args)) };
     },
-    runSearch: async ({ env, traceId, method, prompt, execution }) => {
+    runSearch: async ({ env, traceId, method, prompt, traceStart, traceDurationUs, execution }) => {
       const now = Date.now();
-      const base = { id: randomUUID(), createdAt: now, updatedAt: now, threadId: null, prompt };
+      const base = { id: randomUUID(), createdAt: now, updatedAt: now, threadId: null };
       let session: Session;
       let result: SearchResult;
-      if (cleanTraceId(traceId) !== "") {
-        const found = await search(env, traceId);
+      const typedTrace = cleanTraceId(traceId) !== "";
+      // Промт, который сам является TraceId, ищется как трейс — без агента.
+      const pickedTrace = typedTrace ? traceId : (promptTraceId(prompt) ?? "");
+      if (pickedTrace !== "") {
+        const hint = typedTrace ? traceWindow(traceStart, traceDurationUs) : null;
+        const found = await search(env, pickedTrace, hint);
         result = found.result;
         session = {
           ...base,
+          prompt: typedTrace ? prompt : "",
           env: found.target.env,
           mode: "trace",
           traceId: found.traceId,
-          method,
-          query: `TraceId:"${found.traceId}"`,
-          rangeSeconds: SEARCH_RANGE_SECONDS,
+          method: typedTrace ? method : "",
+          query: traceQuery(found.traceId),
+          ...found.window,
           total: result.total,
           errors: countErrors(result),
           logTime: firstLogTime(result),
@@ -684,16 +792,17 @@ export default async function plugin(bb: BbPluginApi) {
         };
       } else {
         const target = resolveTarget(env);
-        const { query, rangeSeconds } = await translatePrompt(target, prompt, execution);
-        result = await searchQuery(target, query, rangeSeconds, true);
+        const { query, ...window } = await translatePrompt(target, prompt, execution);
+        result = await searchQuery(target, query, window, true);
         session = {
           ...base,
+          prompt,
           env: target.env,
           mode: "prompt",
           traceId: null,
           method: "",
           query,
-          rangeSeconds,
+          ...window,
           total: result.total,
           errors: countErrors(result),
           logTime: firstLogTime(result),
@@ -713,7 +822,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     clearSessions: async () => {
       const sessions = await listSessions();
-      for (const session of sessions) await removeSession(session);
+      await Promise.all(sessions.map((session) => removeSession(session)));
       return { removed: sessions.length };
     },
     askAgent: async ({ id, question, execution }) => {
@@ -724,7 +833,7 @@ export default async function plugin(bb: BbPluginApi) {
       const source: LogSource =
         session.mode === "trace" && session.traceId
           ? { kind: "trace", traceId: session.traceId }
-          : { kind: "query", query: session.query, rangeSeconds: session.rangeSeconds, prompt: session.prompt };
+          : { kind: "query", query: session.query, prompt: session.prompt, ...sessionWindow(session) };
       const spawned = await bb.sdk.threads.spawn({
         ...personalThread(),
         ...(execution ?? {}),
@@ -739,6 +848,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.onDispose(async () => {
+    clearInterval(purgeTimer);
     await Promise.all([graylog.close(), ...[...jaegers.values()].map((c) => c.close())]);
   });
 }
