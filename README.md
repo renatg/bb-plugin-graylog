@@ -18,7 +18,9 @@
   (JSON с отступами), атрибуты, исключение, SpanId/EventId.
 - **Продолжить с агентом**: первый вопрос создаёт скрытый тред с найденными логами,
   дальше — встроенный чат в окне плагина.
-- **История поисков**: группы по окружениям, фильтр, удаление; хранится в `bb.storage.kv`.
+- **История поисков**: группы по окружениям, фильтр, удаление; записи лежат в `bb.storage.kv`,
+  найденные логи — 7 дней в SQLite плагина. Открытие записи не обращается к Graylog, это делает
+  кнопка «Обновить».
 
 ## Требования
 
@@ -54,8 +56,8 @@ bb plugin update graylog          # подтянуть новую версию
 ## Устройство
 
 - `server.ts` — MCP-клиенты (graylog по stdio, Jaeger по HTTP) и RPC:
-  `instances`, `search`, `defaults`, `jaeger*`, `runSearch`, `sessions`, `session`,
-  `archiveSession`, `askAgent`.
+  `instances`, `search`, `defaults`, `jaeger*`, `runSearch`, `sessions`, `session`, `refreshSession`,
+  `archiveSession`, `clearSessions`, `askAgent`.
 - `lib/graylog.ts` — окружения и стримы, разбор `search_messages` (атрибуты, тела, HTTP),
   промты агенту и перевод описания в запрос.
 - `lib/jaeger.ts` — окружения Jaeger, интервалы, разбор ответов MCP jaeger.

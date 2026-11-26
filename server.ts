@@ -6,7 +6,8 @@
 //   search    — логи по TraceId,
 //   runSearch — поиск логов по TraceId или по промту (промт переводит в запрос
 //               Graylog короткий служебный тред агента), без анализа;
-//   sessions / session / archiveSession — история поисков (bb.storage.kv);
+//   sessions / session / archiveSession / clearSessions — история поисков (bb.storage.kv),
+//   session отдаёт логи из SQLite плагина, refreshSession перезапрашивает их;
 //   askAgent  — первый вопрос агенту о найденных логах → скрытый тред сессии.
 // И HTTP MCP Jaeger выбранного окружения (адреса — lib/jaeger.ts) для поиска трейсов:
 //   jaegerServices / jaegerOperations / jaegerTraces.
@@ -21,6 +22,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { summarize } from "./lib/logview";
 import {
   buildLogsPrompt,
   buildQueryTranslationPrompt,
@@ -59,6 +61,15 @@ const executionSchema = z.object({
 });
 export type Execution = z.infer<typeof executionSchema>;
 
+function countErrors(result: SearchResult): number {
+  return summarize(result.rows, result.total).errors;
+}
+
+/** Время первого сообщения; строки результата идут по времени. */
+function firstLogTime(result: SearchResult): string {
+  return result.rows.find((row) => row.time !== "")?.time ?? "";
+}
+
 /** Метка сессий плагина в pluginMetadata треда. */
 const SESSION_KIND = "session";
 const HELPER_KIND = "helper";
@@ -71,10 +82,16 @@ const sessionSchema = z.object({
   env: z.string(),
   mode: z.enum(["trace", "prompt"]),
   traceId: z.string().nullable(),
+  /** Метод (корневой span трейса из Jaeger), по которому выбран трейс; пусто, если TraceId введён вручную. */
+  method: z.string().default(""),
   prompt: z.string(),
   query: z.string(),
   rangeSeconds: z.number(),
   total: z.number(),
+  /** Число сообщений с ошибками среди загруженных; null — не считалось (старые записи). */
+  errors: z.number().nullable().default(null),
+  /** Время самого раннего из загруженных сообщений (ISO); пусто — логов нет или время неизвестно. */
+  logTime: z.string().default(""),
   title: z.string(),
   threadId: z.string().nullable(),
 });
@@ -127,6 +144,7 @@ export const rpcContract = defineRpcContract({
       .object({
         env: z.string().min(1),
         traceId: z.string().trim().max(200).default(""),
+        method: z.string().trim().max(500).default(""),
         prompt: z.string().trim().max(5_000).default(""),
         execution: executionSchema.optional(),
       })
@@ -139,13 +157,23 @@ export const rpcContract = defineRpcContract({
     input: z.null(),
     output: z.object({ sessions: z.array(sessionSchema) }),
   },
+  /** Запись истории с логами из базы; result — null, если логи не сохранены или уже удалены. */
   session: {
     input: z.object({ id: z.string().min(1) }),
-    output: sessionWithLogs,
+    output: z.object({ session: sessionSchema, result: searchResultSchema.nullable() }),
+  },
+  /** Повторный запрос в Graylog; kept — найти ничего не удалось и оставлены сохранённые логи. */
+  refreshSession: {
+    input: z.object({ id: z.string().min(1) }),
+    output: sessionWithLogs.extend({ kept: z.boolean() }),
   },
   archiveSession: {
     input: z.object({ id: z.string().min(1) }),
     output: z.object({ ok: z.boolean() }),
+  },
+  clearSessions: {
+    input: z.null(),
+    output: z.object({ removed: z.number() }),
   },
   askAgent: {
     input: z.object({
@@ -295,6 +323,9 @@ const TRANSLATE_TIMEOUT_MS = 180_000;
 const QUERY_RETRY_TEXT =
   'Ответь только одной строкой JSON вида {"query": "...", "range_seconds": N} — без пояснений.';
 const SESSION_KEY_PREFIX = "session:";
+/** Сколько хранить найденные логи в базе плагина; сами записи истории не удаляются. */
+const LOGS_RETENTION_DAYS = 7;
+const LOGS_RETENTION_MS = LOGS_RETENTION_DAYS * 24 * 3600 * 1000;
 /** Проект BB для тредов без проекта. */
 const PERSONAL_PROJECT_ID = "proj_personal";
 /** Модель нового треда по умолчанию: opencode — On-Prem (private). */
@@ -491,6 +522,70 @@ export default async function plugin(bb: BbPluginApi) {
     return parsed.data;
   }
 
+  // Логи лежат в SQLite плагина: значения kv ограничены 256 КБ.
+  const db = bb.storage.database();
+  bb.storage.migrate(db, [
+    "CREATE TABLE logs (session_id TEXT PRIMARY KEY, saved_at INTEGER NOT NULL, result TEXT NOT NULL)",
+  ]);
+
+  function purgeExpiredLogs(): void {
+    const { changes } = db.prepare("DELETE FROM logs WHERE saved_at < ?").run(Date.now() - LOGS_RETENTION_MS);
+    if (changes > 0) db.pragma("incremental_vacuum");
+  }
+  /** Дописывает logTime старым записям, пока их логи ещё лежат в базе. */
+  async function backfillLogTimes(): Promise<void> {
+    for (const session of await listSessions()) {
+      if (session.logTime !== "") continue;
+      const saved = readLogs(session.id);
+      const logTime = saved ? firstLogTime(saved) : "";
+      if (logTime !== "") await kv.set(sessionKey(session.id), { ...session, logTime });
+    }
+  }
+  // До очистки: у просроченных логов это последний шанс узнать их время.
+  await backfillLogTimes();
+  purgeExpiredLogs();
+
+  function saveLogs(id: string, result: SearchResult): void {
+    purgeExpiredLogs();
+    db.prepare("INSERT OR REPLACE INTO logs (session_id, saved_at, result) VALUES (?, ?, ?)").run(
+      id,
+      Date.now(),
+      JSON.stringify(result),
+    );
+  }
+
+  function loadLogs(id: string): SearchResult | null {
+    purgeExpiredLogs();
+    return readLogs(id);
+  }
+
+  function readLogs(id: string): SearchResult | null {
+    const row = db.prepare("SELECT result FROM logs WHERE session_id = ?").get(id) as
+      | { result: string }
+      | undefined;
+    if (!row) return null;
+    const parsed = searchResultSchema.safeParse(JSON.parse(row.result));
+    return parsed.success ? parsed.data : null;
+  }
+
+  /**
+   * Перезапрашивает логи и обновляет сохранённые. Пустой ответ не затирает найденное
+   * раньше: период отсчитывается от текущего момента, и старые логи из него выпадают.
+   */
+  async function refreshLogs(id: string) {
+    const fresh = await sessionLogs(await loadSession(id));
+    // Повторное чтение: удалённую тем временем сессию не воскрешаем.
+    const session = await loadSession(id);
+    if (fresh.rows.length === 0 && session.total > 0) {
+      const saved = loadLogs(id);
+      return { session, result: saved ?? fresh, kept: saved !== null };
+    }
+    saveLogs(id, fresh);
+    const updated = { ...session, total: fresh.total, errors: countErrors(fresh), logTime: firstLogTime(fresh) };
+    await kv.set(sessionKey(id), updated);
+    return { session: updated, result: fresh, kept: false };
+  }
+
   async function listSessions(): Promise<Session[]> {
     const keys = await kv.list(SESSION_KEY_PREFIX);
     const sessions: Session[] = [];
@@ -499,6 +594,19 @@ export default async function plugin(bb: BbPluginApi) {
       if (parsed.success) sessions.push(parsed.data);
     }
     return sessions.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /** Удаляет сессию из истории и архивирует её тред агента; сбой архивации не мешает удалению. */
+  async function removeSession(session: Session): Promise<void> {
+    await kv.delete(sessionKey(session.id));
+    db.prepare("DELETE FROM logs WHERE session_id = ?").run(session.id);
+    if (session.threadId) {
+      try {
+        await bb.sdk.threads.archive({ threadId: session.threadId });
+      } catch (err) {
+        bb.log.warn(`не удалось архивировать тред ${session.threadId}: ${String(err)}`);
+      }
+    }
   }
 
   /** Тред без проекта — как New thread с «No project». */
@@ -553,7 +661,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (errorsOnly) args.with_errors = true;
       return { traces: parseTraces(await jaeger(env).callTool("search_traces", args)) };
     },
-    runSearch: async ({ env, traceId, prompt, execution }) => {
+    runSearch: async ({ env, traceId, method, prompt, execution }) => {
       const now = Date.now();
       const base = { id: randomUUID(), createdAt: now, updatedAt: now, threadId: null, prompt };
       let session: Session;
@@ -566,9 +674,12 @@ export default async function plugin(bb: BbPluginApi) {
           env: found.target.env,
           mode: "trace",
           traceId: found.traceId,
+          method,
           query: `TraceId:"${found.traceId}"`,
           rangeSeconds: SEARCH_RANGE_SECONDS,
           total: result.total,
+          errors: countErrors(result),
+          logTime: firstLogTime(result),
           title: `${found.target.env}: ${found.traceId}`,
         };
       } else {
@@ -580,37 +691,36 @@ export default async function plugin(bb: BbPluginApi) {
           env: target.env,
           mode: "prompt",
           traceId: null,
+          method: "",
           query,
           rangeSeconds,
           total: result.total,
+          errors: countErrors(result),
+          logTime: firstLogTime(result),
           title: `${target.env}: ${titleFromPrompt(prompt)}`,
         };
       }
       await kv.set(sessionKey(session.id), session);
+      saveLogs(session.id, result);
       return { session, result };
     },
     sessions: async () => ({ sessions: await listSessions() }),
-    session: async ({ id }) => {
-      const session = await loadSession(id);
-      return { session, result: await sessionLogs(session) };
-    },
+    session: async ({ id }) => ({ session: await loadSession(id), result: loadLogs(id) }),
+    refreshSession: async ({ id }) => refreshLogs(id),
     archiveSession: async ({ id }) => {
-      const session = await loadSession(id);
-      await kv.delete(sessionKey(id));
-      if (session.threadId) {
-        try {
-          await bb.sdk.threads.archive({ threadId: session.threadId });
-        } catch (err) {
-          bb.log.warn(`не удалось архивировать тред ${session.threadId}: ${String(err)}`);
-        }
-      }
+      await removeSession(await loadSession(id));
       return { ok: true };
+    },
+    clearSessions: async () => {
+      const sessions = await listSessions();
+      for (const session of sessions) await removeSession(session);
+      return { removed: sessions.length };
     },
     askAgent: async ({ id, question, execution }) => {
       const session = await loadSession(id);
       if (session.threadId) return { threadId: session.threadId };
       const target = resolveTarget(session.env);
-      const result = await sessionLogs(session);
+      const result = loadLogs(id) ?? (await sessionLogs(session));
       const source: LogSource =
         session.mode === "trace" && session.traceId
           ? { kind: "trace", traceId: session.traceId }

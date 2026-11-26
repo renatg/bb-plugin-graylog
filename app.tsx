@@ -2,7 +2,7 @@
 // Слева история поисков, справа — новый поиск или найденные логи. Поиск не
 // анализирует логи; диалог с агентом начинается по кнопке под результатами.
 // Блок Jaeger ищет трейсы по сервису/операции/интервалу и подставляет TraceId.
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
   definePluginApp,
@@ -29,6 +29,7 @@ import {
   type StatusKind,
   statusKind,
   summarize,
+  splitAttributes,
   summaryLine,
   titleWithoutEnv,
 } from "./lib/logview";
@@ -50,6 +51,48 @@ type Env = { value: string; label: string };
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
+}
+
+/** Параметры последнего поиска: переживают перезагрузку; недоступное хранилище не ломает форму. */
+type LastSearch = {
+  env: string;
+  service: string;
+  operation: string;
+  lookback: Lookback;
+  errorsOnly: boolean;
+};
+
+const LAST_SEARCH_KEY = "bb-graylog:lastSearch";
+
+function loadLastSearch(): LastSearch {
+  const last: LastSearch = {
+    env: "",
+    service: "",
+    operation: "",
+    lookback: DEFAULT_LOOKBACK,
+    errorsOnly: false,
+  };
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(LAST_SEARCH_KEY) ?? "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return last;
+    const raw = parsed as Record<string, unknown>;
+    if (typeof raw.env === "string") last.env = raw.env;
+    if (typeof raw.service === "string") last.service = raw.service;
+    if (typeof raw.operation === "string") last.operation = raw.operation;
+    if (LOOKBACKS.some((item) => item.value === raw.lookback)) last.lookback = raw.lookback as Lookback;
+    if (typeof raw.errorsOnly === "boolean") last.errorsOnly = raw.errorsOnly;
+  } catch {
+    // битые данные — начинаем с значений по умолчанию
+  }
+  return last;
+}
+
+function saveLastSearch(patch: Partial<LastSearch>) {
+  try {
+    localStorage.setItem(LAST_SEARCH_KEY, JSON.stringify({ ...loadLastSearch(), ...patch }));
+  } catch {
+    // хранилище недоступно — параметры живут только до перезагрузки
+  }
 }
 
 function useEnvs() {
@@ -106,6 +149,11 @@ function formatTime(iso: string): string {
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
 }
 
+/** Цвет названия по наличию ошибок: в списке трейсов и в истории поисков. */
+function errorColor(hasErrors: boolean): string {
+  return hasErrors ? "text-destructive" : "text-emerald-600 dark:text-emerald-400";
+}
+
 /** Поиск трейсов в Jaeger окружения env; onPick получает выбранный trace_id. */
 function JaegerPicker({
   env,
@@ -113,19 +161,25 @@ function JaegerPicker({
   picked,
 }: {
   env: string;
-  onPick: (traceId: string) => void;
+  onPick: (traceId: string, method: string) => void;
   picked: string;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const supported = env !== "" && JAEGER_ENVS[env] !== undefined;
-  const [open, setOpen] = useState(false);
+  // Сохранённый выбор применяется один раз, когда подгрузятся списки сервисов и операций.
+  const [initial] = useState(() => {
+    const saved = loadLastSearch();
+    return saved.env === env && saved.service !== "" ? saved : null;
+  });
+  const restore = useRef<LastSearch | null>(initial);
+  const [open, setOpen] = useState(initial !== null);
   const [services, setServices] = useState<string[] | null>(null);
   const [servicesError, setServicesError] = useState<string | null>(null);
   const [service, setService] = useState("");
   const [operations, setOperations] = useState<string[] | null>(null);
   const [operation, setOperation] = useState("");
-  const [lookback, setLookback] = useState<Lookback>(DEFAULT_LOOKBACK);
-  const [errorsOnly, setErrorsOnly] = useState(false);
+  const [lookback, setLookback] = useState<Lookback>(() => loadLastSearch().lookback);
+  const [errorsOnly, setErrorsOnly] = useState(() => loadLastSearch().errorsOnly);
   const [traces, setTraces] = useState<TraceSummary[] | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -144,7 +198,14 @@ function JaegerPicker({
     let cancelled = false;
     rpc.call("jaegerServices", { env }).then(
       (result) => {
-        if (!cancelled) setServices(result.services);
+        if (cancelled) return;
+        setServices(result.services);
+        const wanted = restore.current;
+        if (wanted && wanted.env === env && result.services.includes(wanted.service)) {
+          setService(wanted.service);
+        } else {
+          restore.current = null;
+        }
       },
       (cause) => {
         if (!cancelled) setServicesError(errorText(cause));
@@ -163,7 +224,13 @@ function JaegerPicker({
     let cancelled = false;
     rpc.call("jaegerOperations", { env, service }).then(
       (result) => {
-        if (!cancelled) setOperations(result.operations);
+        if (cancelled) return;
+        setOperations(result.operations);
+        const wanted = restore.current;
+        if (wanted && wanted.service === service && result.operations.includes(wanted.operation)) {
+          setOperation(wanted.operation);
+        }
+        restore.current = null;
       },
       (cause) => {
         if (cancelled) return;
@@ -219,7 +286,11 @@ function JaegerPicker({
             className={controlClass}
             value={service}
             disabled={services === null}
-            onChange={(event) => setService(event.target.value)}
+            onChange={(event) => {
+              restore.current = null;
+              setService(event.target.value);
+              saveLastSearch({ service: event.target.value, operation: "" });
+            }}
           >
             <option value="">
               {!supported ? "—" : services === null ? "Загрузка…" : "— выберите сервис —"}
@@ -245,7 +316,10 @@ function JaegerPicker({
               className={controlClass}
               value={operation}
               disabled={service === "" || operations === null}
-              onChange={(event) => setOperation(event.target.value)}
+              onChange={(event) => {
+                setOperation(event.target.value);
+                saveLastSearch({ operation: event.target.value });
+              }}
             >
               <option value="">
                 {service !== "" && operations === null ? "Загрузка…" : "— все операции —"}
@@ -261,7 +335,10 @@ function JaegerPicker({
             <select
               className={controlClass}
               value={lookback}
-              onChange={(event) => setLookback(event.target.value as Lookback)}
+              onChange={(event) => {
+                setLookback(event.target.value as Lookback);
+                saveLastSearch({ lookback: event.target.value as Lookback });
+              }}
             >
               {LOOKBACKS.map((item) => (
                 <option key={item.value} value={item.value}>
@@ -275,7 +352,10 @@ function JaegerPicker({
           <input
             type="checkbox"
             checked={errorsOnly}
-            onChange={(event) => setErrorsOnly(event.target.checked)}
+            onChange={(event) => {
+              setErrorsOnly(event.target.checked);
+              saveLastSearch({ errorsOnly: event.target.checked });
+            }}
           />
           Только с ошибками
         </label>
@@ -307,14 +387,16 @@ function JaegerPicker({
                 <button
                   type="button"
                   title="Подставить TraceId"
-                  onClick={() => onPick(trace.traceId)}
+                  onClick={() => onPick(trace.traceId, trace.rootSpanName)}
                   className="flex min-w-0 flex-1 flex-col gap-0.5 px-3 py-2 text-left text-xs hover:bg-accent"
                 >
                   <span className="flex flex-wrap items-center gap-x-2 text-sm">
                     {trace.hasErrors ? (
                       <span className="font-medium text-destructive">ошибка</span>
                     ) : null}
-                    <span className="font-medium">{trace.rootSpanName || "(без имени)"}</span>
+                    <span className={cn("font-medium", errorColor(trace.hasErrors))}>
+                      {trace.rootSpanName || "(без имени)"}
+                    </span>
                     <span className="text-muted-foreground">{formatDuration(trace.durationUs)}</span>
                   </span>
                   <span className="text-muted-foreground">
@@ -466,7 +548,7 @@ function LogLine({ row, startMs }: { row: LogRow; startMs: number | null }) {
   const kind = levelKind(row.level);
   const summary = summaryLine(row);
   const body = row.body !== "" ? prettyBody(row.body) : null;
-  const attributes = Object.entries(row.attributes).filter(([, value]) => value !== "");
+  const { inline: attributes, blocks } = splitAttributes(row.attributes);
   return (
     <li className={cn("text-xs", LEVEL_ROW[kind])}>
       <button
@@ -508,7 +590,13 @@ function LogLine({ row, startMs }: { row: LogRow; startMs: number | null }) {
             <span className="break-all">{row.service || "—"}</span>
             <button
               type="button"
-              onClick={() => copyText([row.message, row.body, row.exception].filter((p) => p !== "").join("\n\n"))}
+              onClick={() =>
+                copyText(
+                  [row.message, ...blocks.map(([, value]) => value), row.body, row.exception]
+                    .filter((p) => p !== "")
+                    .join("\n\n"),
+                )
+              }
               className="ml-auto underline hover:text-foreground"
             >
               Копировать всё
@@ -548,6 +636,9 @@ function LogLine({ row, startMs }: { row: LogRow; startMs: number | null }) {
             </dl>
           ) : null}
           {body ? <CodeBlock title={bodyTitle(row, formatSize(row.body))} text={body.text} /> : null}
+          {blocks.map(([key, value]) => (
+            <CodeBlock key={key} title={key} text={prettyBody(value).text} />
+          ))}
           {row.exception !== "" ? <CodeBlock title="Exception" text={row.exception} tone="error" /> : null}
           {attributes.length > 0 ? (
             <details>
@@ -647,16 +738,26 @@ const PANEL_PATH = "graylog";
 /** Сессия, только что найденная формой: логи уже есть, перезапрашивать не нужно. */
 type Found = { session: Session; result: SearchResult };
 
+/** Открытая запись истории; result — null, если логов в базе нет. */
+type Opened = { session: Session; result: SearchResult | null };
+
 /** Форма нового поиска. */
 function SearchForm({ onFound }: { onFound: (found: Found) => void }) {
   const rpc = useRpc<typeof rpcContract>();
   const { envs, error: envError, reload } = useEnvs();
-  const [env, setEnv] = useState("");
+  const [env, setEnv] = useState(() => loadLastSearch().env);
   const [traceId, setTraceId] = useState("");
+  // Метод выбранного в Jaeger трейса; ручной ввод TraceId его сбрасывает.
+  const [method, setMethod] = useState("");
   const [prompt, setPrompt] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { execution, setExecution, loaded } = useDefaultExecution();
+
+  // Сохранённое окружение могло исчезнуть из списка — тогда выбор сбрасывается.
+  useEffect(() => {
+    if (envs !== null && env !== "" && !envs.some((item) => item.value === env)) setEnv("");
+  }, [envs, env]);
 
   const hasTrace = traceId.trim() !== "";
   const hasPrompt = prompt.trim() !== "";
@@ -671,6 +772,7 @@ function SearchForm({ onFound }: { onFound: (found: Found) => void }) {
       const found = await rpc.call("runSearch", {
         env,
         traceId: traceId.trim(),
+        method: hasTrace ? method : "",
         prompt: hasTrace ? "" : prompt.trim(),
         ...(execution ? { execution } : {}),
       });
@@ -682,8 +784,9 @@ function SearchForm({ onFound }: { onFound: (found: Found) => void }) {
     }
   };
 
-  const pickTrace = (picked: string) => {
+  const pickTrace = (picked: string, pickedMethod: string) => {
     setTraceId(picked);
+    setMethod(pickedMethod);
     toast.success("TraceId подставлен.");
   };
 
@@ -695,7 +798,10 @@ function SearchForm({ onFound }: { onFound: (found: Found) => void }) {
           className={controlClass}
           value={env}
           disabled={envs === null}
-          onChange={(event) => setEnv(event.target.value)}
+          onChange={(event) => {
+            setEnv(event.target.value);
+            saveLastSearch({ env: event.target.value, service: "", operation: "" });
+          }}
         >
           <option value="">{envs === null ? "Загрузка…" : "— выберите окружение —"}</option>
           {(envs ?? []).map((item) => (
@@ -717,7 +823,10 @@ function SearchForm({ onFound }: { onFound: (found: Found) => void }) {
       <Field label="TraceId">
         <Input
           value={traceId}
-          onChange={(event) => setTraceId(event.target.value)}
+          onChange={(event) => {
+            setTraceId(event.target.value);
+            setMethod("");
+          }}
           placeholder="4bf92f3577b34da6a3ce929d0e0e4736"
           className="font-mono placeholder:text-muted-foreground/50"
         />
@@ -772,16 +881,6 @@ function SearchForm({ onFound }: { onFound: (found: Found) => void }) {
   );
 }
 
-function timeAgo(ms: number): string {
-  const seconds = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (seconds < 60) return "только что";
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} мин назад`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours} ч назад`;
-  return new Date(ms).toLocaleDateString();
-}
-
 /** Цвет заголовка раздела истории по окружению; классы статичны, чтобы Tailwind их не вырезал. */
 const ENV_COLORS: Record<string, string> = {
   dev: "text-sky-600 dark:text-sky-400",
@@ -826,6 +925,12 @@ function saveCollapsed(state: Record<string, boolean>) {
   }
 }
 
+/** Красный — в логах есть ошибки, зелёный — нет; пустой или не посчитанный результат без цвета. */
+function resultColor({ errors, total }: Session): string | undefined {
+  if (errors === null || total === 0) return undefined;
+  return errorColor(errors > 0);
+}
+
 /** История поисков: новые сверху, «×» удаляет. */
 function SessionList({
   sessions,
@@ -834,6 +939,7 @@ function SessionList({
   onOpen,
   onNew,
   onArchive,
+  onClear,
 }: {
   sessions: Session[] | null;
   error: string | null;
@@ -841,8 +947,10 @@ function SessionList({
   onOpen: (id: string) => void;
   onNew: () => void;
   onArchive: (session: Session) => void;
+  onClear: () => void;
 }) {
   const [filter, setFilter] = useState<string | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(loadCollapsed);
   const groups = groupByEnv(sessions ?? []);
   const activeEnv = sessions?.find((session) => session.id === activeId)?.env ?? null;
@@ -867,11 +975,18 @@ function SessionList({
         onClick={() => onOpen(session.id)}
         className="flex min-w-0 flex-1 flex-col gap-0.5 px-2 py-1.5 text-left"
       >
-        <span className="truncate text-sm">{titleWithoutEnv(session.title, session.env)}</span>
+        <span
+          className={cn("truncate text-sm", resultColor(session))}
+          title={session.mode === "trace" && session.method !== "" ? (session.traceId ?? undefined) : undefined}
+        >
+          {session.mode === "trace" && session.method !== ""
+            ? session.method
+            : titleWithoutEnv(session.title, session.env)}
+        </span>
         <span className="flex flex-wrap items-center gap-x-1.5 text-[11px] text-muted-foreground">
           <span>{session.mode === "trace" ? "TraceId" : "описание"}</span>
           <span>· {session.total} сообщ.</span>
-          <span>· {timeAgo(session.updatedAt)}</span>
+          {session.logTime !== "" ? <span>· {formatTime(session.logTime)}</span> : null}
           {session.threadId ? <span title="Есть диалог с агентом">· 💬</span> : null}
         </span>
       </button>
@@ -901,6 +1016,40 @@ function SessionList({
           Новый поиск
         </Button>
       </div>
+      {sessions !== null && sessions.length > 0 ? (
+        <div className="flex items-center gap-2 px-3 pb-2 text-xs">
+          {confirmClear ? (
+            <>
+              <span className="text-muted-foreground">Удалить всю историю ({sessions.length})?</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmClear(false);
+                  onClear();
+                }}
+                className="font-medium text-destructive hover:underline"
+              >
+                Да
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmClear(false)}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                Отмена
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmClear(true)}
+              className="text-muted-foreground hover:text-destructive"
+            >
+              Очистить историю
+            </button>
+          )}
+        </div>
+      ) : null}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
         {error !== null ? (
           <p className="px-1 text-xs text-destructive">Не удалось загрузить историю: {error}</p>
@@ -1025,37 +1174,45 @@ function AskAgent({ sessionId, onStarted }: { sessionId: string; onStarted: (thr
 /** Сессия: что искали, найденные логи и диалог с агентом. */
 function SessionView({
   id,
-  initial,
   onChanged,
   onBack,
 }: {
   id: string;
-  initial: Found | null;
   onChanged: () => void;
   onBack: () => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
-  const [found, setFound] = useState<Found | null>(initial?.session.id === id ? initial : null);
+  const [found, setFound] = useState<Opened | null>(null);
+  const [kept, setKept] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
-  const load = useCallback(() => {
-    setRefreshing(true);
-    setError(null);
-    return rpc.call("session", { id }).then(
-      (next) => setFound(next),
-      (cause) => setError(errorText(cause)),
-    ).finally(() => setRefreshing(false));
+  // Открытие записи читает логи из базы плагина, Graylog опрашивает только «Обновить».
+  useEffect(() => {
+    let cancelled = false;
+    rpc.call("session", { id }).then(
+      (next) => !cancelled && setFound(next),
+      (cause) => !cancelled && setError(errorText(cause)),
+    );
+    return () => {
+      cancelled = true;
+    };
   }, [rpc, id]);
 
-  useEffect(() => {
-    if (initial?.session.id === id) {
-      setFound(initial);
-      return;
+  const refresh = async () => {
+    setRefreshing(true);
+    setError(null);
+    try {
+      const next = await rpc.call("refreshSession", { id });
+      setFound(next);
+      setKept(next.kept);
+      onChanged();
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setRefreshing(false);
     }
-    setFound(null);
-    void load();
-  }, [id, initial, load]);
+  };
 
   if (found === null) {
     return (
@@ -1085,7 +1242,7 @@ function SessionView({
             size="sm"
             variant="outline"
             disabled={refreshing}
-            onClick={() => void load()}
+            onClick={() => void refresh()}
             className="ml-auto"
           >
             {refreshing ? "Обновляю…" : "Обновить"}
@@ -1108,7 +1265,19 @@ function SessionView({
           </p>
         )}
       </header>
-      <LogPreview result={result} />
+      {kept ? (
+        <p className="text-xs text-muted-foreground">
+          Graylog ничего не нашёл за этот период — показаны сохранённые ранее логи.
+        </p>
+      ) : null}
+      {result === null ? (
+        <p className="text-sm text-muted-foreground">
+          Логи этого поиска не сохранены или удалены по сроку хранения (7 дней). Нажмите «Обновить», чтобы
+          запросить их из Graylog.
+        </p>
+      ) : (
+        <LogPreview result={result} />
+      )}
       {session.threadId ? (
         <section className="flex flex-col gap-2">
           <span className="text-sm font-medium">Диалог с агентом</span>
@@ -1154,7 +1323,6 @@ function GraylogPage({ subPath }: PluginNavPanelProps) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
   const { sessions, error, reload, setSessions } = useSessions();
-  const [justFound, setJustFound] = useState<Found | null>(null);
   const first = subPath.split("/")[0] ?? "";
   const activeId = first === "" ? null : decodeURIComponent(first);
 
@@ -1174,6 +1342,18 @@ function GraylogPage({ subPath }: PluginNavPanelProps) {
     }
   };
 
+  const clearAll = async () => {
+    try {
+      await rpc.call("clearSessions", null);
+      setSessions([]);
+      if (activeId !== null) open(null);
+      toast.success("История поисков очищена.");
+    } catch (cause) {
+      toast.error(errorText(cause));
+      reload();
+    }
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col md:flex-row">
       <SessionList
@@ -1183,13 +1363,13 @@ function GraylogPage({ subPath }: PluginNavPanelProps) {
         onOpen={open}
         onNew={() => open(null)}
         onArchive={(session) => void archive(session)}
+        onClear={() => void clearAll()}
       />
       <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
         {/* Форма остаётся смонтированной, чтобы состояние поиска trace сохранялось при возврате из логов. */}
         <div className={activeId === null ? undefined : "hidden"}>
           <SearchForm
             onFound={(found) => {
-              setJustFound(found);
               reload();
               open(found.session.id);
             }}
@@ -1197,8 +1377,8 @@ function GraylogPage({ subPath }: PluginNavPanelProps) {
         </div>
         {activeId === null ? null : (
           <SessionView
+            key={activeId}
             id={activeId}
-            initial={justFound}
             onChanged={reload}
             onBack={() => open(null)}
           />

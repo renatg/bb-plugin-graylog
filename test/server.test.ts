@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
 import {
@@ -11,7 +11,7 @@ import {
 import { formatDuration, jaegerMcpUrls, jaegerTraceUrl, parseOperations, parseServices, parseTraces } from "../lib/jaeger";
 import { startFakeJaeger } from "./fake-jaeger";
 import {
-  formatMs, formatSize, groupByEnv, levelKind, offsetLabel, prettyBody, serviceColor, shortService, statusKind, summarize, summaryLine, titleWithoutEnv,
+  formatMs, formatSize, groupByEnv, levelKind, offsetLabel, prettyBody, serviceColor, shortService, splitAttributes, statusKind,summarize, summaryLine, titleWithoutEnv,
 } from "../lib/logview";
 
 const disposers: Array<() => Promise<void>> = [];
@@ -139,6 +139,11 @@ describe("parsing request/response logs", () => {
   });
   it("renders templates with format specifiers and keeps unknown placeholders", () => {
     expect(renderTemplate("took {Elapsed:0.00} ms for {Id}", { Elapsed: "1.5" })).toBe("took 1.5 ms for {Id}");
+  });
+  it("separates multiline attributes from inline ones", () => {
+    expect(splitAttributes({ Method: "POST", Request: "POST /a\nHost: h", Empty: "", Id: "1\n" })).toEqual({
+      inline: [["Method", "POST"], ["Id", "1\n"]], blocks: [["Request", "POST /a\nHost: h"]],
+    });
   });
   it("pretty-prints JSON bodies and classifies statuses", () => {
     expect(prettyBody('{"a":1}')).toEqual({ text: '{\n  "a": 1\n}', json: true });
@@ -390,7 +395,7 @@ describe("server rpc via MCP", () => {
     expect(spawned).toHaveLength(0);
   }, 30_000);
 
-  it("session reloads logs; askAgent starts a hidden thread with logs once; archive removes it", async () => {
+  it("session returns stored logs; askAgent starts a hidden thread with logs once; archive removes it", async () => {
     const { harness, spawned, archived } = await setup();
     const { session } = await harness.behavior.callRpc("runSearch", { env: "dev", traceId: "abc" }) as { session: { id: string } };
     const reopened = await harness.behavior.callRpc("session", { id: session.id }) as { result: { total: number } };
@@ -412,6 +417,62 @@ describe("server rpc via MCP", () => {
     expect(archived).toEqual(["thr_new"]);
     expect((await harness.behavior.callRpc("sessions", null) as { sessions: unknown[] }).sessions).toEqual([]);
     await expect(harness.behavior.callRpc("session", { id: session.id })).rejects.toThrow(/не найдена/);
+  }, 30_000);
+
+  it("runSearch stores the method picked from Jaeger", async () => {
+    const { harness } = await setup();
+    const withMethod = await harness.behavior.callRpc("runSearch", { env: "dev", traceId: "abc", method: "GET /users" }) as { session: { method: string } };
+    expect(withMethod.session.method).toBe("GET /users");
+    const manual = await harness.behavior.callRpc("runSearch", { env: "dev", traceId: "def" }) as { session: { method: string } };
+    expect(manual.session.method).toBe("");
+  }, 30_000);
+
+  it("runSearch stores the number of errors found", async () => {
+    const { harness } = await setup();
+    const { session, result } = await harness.behavior.callRpc("runSearch", { env: "dev", traceId: "abc" }) as {
+      session: { id: string; errors: number }; result: { rows: Array<{ level: string }> };
+    };
+    expect(session.errors).toBe(result.rows.filter((row) => /error|fatal|crit/i.test(row.level)).length);
+    const reopened = await harness.behavior.callRpc("session", { id: session.id }) as { session: { errors: number } };
+    expect(reopened.session.errors).toBe(session.errors);
+  }, 30_000);
+
+  it("runSearch stores the time of the earliest log", async () => {
+    const { harness } = await setup();
+    const { session, result } = await harness.behavior.callRpc("runSearch", { env: "dev", traceId: "abc" }) as {
+      session: { logTime: string }; result: { rows: Array<{ time: string }> };
+    };
+    expect(session.logTime).not.toBe("");
+    expect(session.logTime).toBe(result.rows[0]?.time);
+  }, 30_000);
+
+  it("session reads logs from the database for 7 days; refreshSession stores them again", async () => {
+    const { harness } = await setup();
+    const { session, result } = await harness.behavior.callRpc("runSearch", { env: "dev", traceId: "abc" }) as {
+      session: { id: string }; result: unknown;
+    };
+    const open = async () => (await harness.behavior.callRpc("session", { id: session.id }) as { result: unknown }).result;
+    expect(await open()).toEqual(result);
+    const day = 24 * 3600 * 1000;
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 6 * day });
+    try {
+      expect(await open()).toEqual(result);
+      vi.setSystemTime(Date.now() + 2 * day);
+      expect(await open()).toBeNull();
+      const refreshed = await harness.behavior.callRpc("refreshSession", { id: session.id }) as { result: unknown; kept: boolean };
+      expect(refreshed.kept).toBe(false);
+      expect(await open()).toEqual(refreshed.result);
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 30_000);
+
+  it("clearSessions removes all sessions from history", async () => {
+    const { harness } = await setup();
+    await harness.behavior.callRpc("runSearch", { env: "dev", traceId: "a" });
+    await harness.behavior.callRpc("runSearch", { env: "dev", traceId: "b" });
+    expect(await harness.behavior.callRpc("clearSessions", null)).toEqual({ removed: 2 });
+    expect((await harness.behavior.callRpc("sessions", null) as { sessions: unknown[] }).sessions).toEqual([]);
   }, 30_000);
 
   it("askAgent with an empty question uses the default task", async () => {

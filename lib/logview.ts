@@ -23,6 +23,23 @@ export function prettyBody(body: string): { text: string; json: boolean } {
   return { text: body, json: false };
 }
 
+/**
+ * Непустые атрибуты: однострочные — для таблицы, многострочные (дампы запросов,
+ * стеки) — для отдельных блоков с сохранением переносов.
+ */
+export function splitAttributes(attributes: Record<string, string>): {
+  inline: Array<[string, string]>;
+  blocks: Array<[string, string]>;
+} {
+  const inline: Array<[string, string]> = [];
+  const blocks: Array<[string, string]> = [];
+  for (const entry of Object.entries(attributes)) {
+    if (entry[1] === "") continue;
+    (entry[1].trim().includes("\n") ? blocks : inline).push(entry);
+  }
+  return { inline, blocks };
+}
+
 /** Порядок окружений в истории: от боевого к разработке, прочие — по алфавиту. */
 export const ENV_ORDER = ["prod", "stage", "hotfix", "dev"];
 
