@@ -54,6 +54,25 @@ function buildServer(calls: JaegerCall[]): McpServer {
             root_service: "Svc.A", root_span_name: "GET /a", span_count: 3, service_count: 1, services: ["Svc.A"] },
           { trace_id: "new", start_time: "2026-11-12T11:00:00Z", duration_us: 2_500_000, has_errors: true,
             root_service: "Svc.A", root_span_name: "GET /a", span_count: 9, service_count: 2, services: ["Svc.A", "Svc.B"] },
+          // Родитель входного спана вне Jaeger: корень не определён.
+          ...(args.service_name === "Svc.Orphan"
+            ? ["orphan", "gone"].map((id) => ({ trace_id: id, start_time: "2026-11-12T09:00:00Z",
+                root_service: "", root_span_name: "" }))
+            : []),
+        ],
+      });
+    },
+  );
+  server.registerTool(
+    "get_trace_topology",
+    { inputSchema: { trace_id: z.string(), depth: z.number().optional() } },
+    async (args) => {
+      calls.push({ tool: "get_trace_topology", args });
+      if (args.trace_id === "gone") return { ...text("trace not found"), isError: true };
+      return text({
+        spans: [
+          { path: "p2/s2", service: "Svc.B", span_name: "consume", start_time: "2026-11-12T09:00:01Z" },
+          { path: "p1/s1", service: "Svc.A", span_name: "POST /hook", start_time: "2026-11-12T09:00:00.5Z" },
         ],
       });
     },

@@ -57,6 +57,7 @@ bb plugin update graylog          # подтянуть новую версию
 | `mcpServerName` | имя MCP-сервера Graylog (по умолчанию `graylog`) |
 | `jaegerMcpUrls` | JSON `{"dev": "https://…/api/ai/mcp/"}` — переопределение адресов Jaeger |
 | `defaultProviderId`, `defaultModel`, `defaultReasoningLevel` | модель агента по умолчанию; пустой провайдер — модель BB |
+| `defaultHostId` | ID машины BB (`bb machine list`), выбранной до первого выбора в форме поиска. Пусто — всё работает на сервере плагина. Выбранная в форме машина запоминается |
 
 ## Устройство
 

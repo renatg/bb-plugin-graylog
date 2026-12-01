@@ -132,6 +132,38 @@ function useDefaultExecution() {
   return { execution, setExecution, loaded };
 }
 
+/** Машина BB: на ней работают MCP-клиенты и треды агента; выбор хранит сервер плагина. */
+function useExecutionHost() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [hosts, setHosts] = useState<{ id: string; name: string; connected: boolean }[] | null>(null);
+  const [hostId, setHostIdState] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+    rpc.call("hosts").then(
+      (result) => {
+        if (cancelled) return;
+        setHosts(result.hosts);
+        setHostIdState(result.hostId);
+      },
+      () => !cancelled && setHosts([]),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [rpc]);
+  const setHostId = async (id: string) => {
+    const previous = hostId;
+    setHostIdState(id);
+    try {
+      await rpc.call("setHost", { hostId: id });
+    } catch (cause) {
+      setHostIdState(previous);
+      toast.error(errorText(cause));
+    }
+  };
+  return { hosts, hostId, setHostId };
+}
+
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <label className="flex flex-col gap-1 text-xs font-medium text-muted-foreground">
@@ -755,6 +787,7 @@ function SearchForm({ onFound }: { onFound: (found: Found) => void }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { execution, setExecution, loaded } = useDefaultExecution();
+  const { hosts, hostId, setHostId } = useExecutionHost();
 
   // Сохранённое окружение могло исчезнуть из списка — тогда выбор сбрасывается.
   useEffect(() => {
@@ -867,6 +900,22 @@ function SearchForm({ onFound }: { onFound: (found: Found) => void }) {
             {loaded ? "По умолчанию BB" : "Загрузка…"}
           </span>
         )}
+      </Field>
+      <Field label="Машина (execution host): MCP Graylog/Jaeger и агент">
+        <select
+          className={controlClass}
+          value={hostId}
+          disabled={hosts === null}
+          onChange={(event) => void setHostId(event.target.value).then(reload)}
+        >
+          <option value="">{hosts === null ? "Загрузка…" : "Сервер плагина (по умолчанию)"}</option>
+          {(hosts ?? []).map((host) => (
+            <option key={host.id} value={host.id}>
+              {host.name || host.id}
+              {host.connected ? "" : " (не в сети)"}
+            </option>
+          ))}
+        </select>
       </Field>
       <Button type="submit" disabled={!canRun}>
         <Icon name="Search" className="size-4" />

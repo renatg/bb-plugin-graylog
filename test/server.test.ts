@@ -2,7 +2,9 @@ import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, makeHostResponse } from "@get-bb/plugin-sdk/testing";
+import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
+import hostEntry from "../host";
 import plugin from "../server";
 import {
   DEFAULT_LOGS_QUESTION, DEFAULT_QUESTION, MAX_RANGE_SECONDS, buildAgentPrompt, buildLogsPrompt, buildQueryTranslationPrompt,
@@ -55,8 +57,16 @@ async function setup(extraSettings: Record<string, string> = {}, fakeEnv: Record
     thr_old: { kind: "session", env: "prod", traceId: "x", prompt: "" },
     thr_foreign: { other: true },
   };
+  // host entry на «выбранной машине» — тот же код, что выполнит демон; MCP — фейковый graylog.
+  const hostHarness = experimental_createHostEntryHarness(hostEntry);
+  disposers.push(() => hostHarness.experimental_dispose());
+  const hostCalls: Array<{ method: string; hostId: string; input: unknown }> = [];
   const { bb, harness } = createFakePluginHost({
     pluginId: "graylog",
+    experimental_callHostRpc: async (call: { method: string; hostId: string; input: unknown }) => {
+      hostCalls.push({ method: call.method, hostId: call.hostId, input: call.input });
+      return hostHarness.experimental_call(call.method as "callTool", call.input as never);
+    },
     settings: { claudeConfigPath: config, jaegerMcpUrls: JSON.stringify({ dev: jaeger.url }), ...extraSettings },
     sdk: {
       threads: {
@@ -73,6 +83,12 @@ async function setup(extraSettings: Record<string, string> = {}, fakeEnv: Record
         delete: async ({ threadId }: { threadId: string }) => { deleted.push(threadId); return {}; },
         send: async (args: Record<string, unknown>) => { sent.push(args); return {}; },
       },
+      hosts: {
+        list: async () => [
+          makeHostResponse({ id: "host_vps", name: "server" }),
+          makeHostResponse({ id: "host_laptop", name: "LAPTOP", status: "disconnected" }),
+        ],
+      },
       projects: {
         defaultExecutionOptions: async () => ({ providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high", serviceTier: "default" }),
       },
@@ -83,7 +99,7 @@ async function setup(extraSettings: Record<string, string> = {}, fakeEnv: Record
   const calls = () => existsSync(log)
     ? readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { tool: string; args: Record<string, unknown> })
     : [];
-  return { harness, spawned, calls, listArgs, archived, deleted, waited, sent, setHelperOutput, jaegerCalls: jaeger.calls, expireJaegerSession: jaeger.expireSession };
+  return { harness, hostCalls, spawned, calls, listArgs, archived, deleted, waited, sent, setHelperOutput, jaegerCalls: jaeger.calls, expireJaegerSession: jaeger.expireSession };
 }
 
 describe("lib/graylog query translation", () => {
@@ -305,6 +321,20 @@ describe("jaeger rpc via HTTP MCP", () => {
     const { harness, jaegerCalls } = await setup();
     await harness.behavior.callRpc("jaegerTraces", { env: "dev", service: "Svc.A", lookback: "5m" });
     expect(jaegerCalls.at(-1)?.args).toEqual({ service_name: "Svc.A", start_time_min: "-5m", search_depth: 20 });
+  }, 30_000);
+
+  it("names traces without a root span after the entry span", async () => {
+    const { harness, jaegerCalls } = await setup();
+    const out = await harness.behavior.callRpc("jaegerTraces", {
+      env: "dev", service: "Svc.Orphan", lookback: "5m",
+    }) as { traces: Array<{ traceId: string; rootService: string; rootSpanName: string }> };
+    const byId = Object.fromEntries(out.traces.map((t) => [t.traceId, t]));
+    expect(byId.orphan).toMatchObject({ rootService: "Svc.A", rootSpanName: "POST /hook" });
+    // Ошибка топологии не роняет список.
+    expect(byId.gone?.rootSpanName).toBe("");
+    expect(
+      jaegerCalls.filter((c) => c.tool === "get_trace_topology").map((c) => c.args.trace_id).sort(),
+    ).toEqual(["gone", "orphan"]);
   }, 30_000);
 
   it("rejects an environment without Jaeger", async () => {
@@ -586,6 +616,53 @@ describe("server rpc via MCP", () => {
     const search = calls().find((c) => c.tool === "search_messages");
     expect(search?.args).toMatchObject({ from: "2026-11-25T11:00:00.000Z", to: "2026-11-25T12:00:00.000Z" });
     expect(search?.args.range_seconds).toBeUndefined();
+  }, 30_000);
+
+  it("setHost: askAgent starts the thread on the selected host", async () => {
+    const { harness, spawned } = await setup();
+    const { session } = await harness.behavior.callRpc("runSearch", { env: "dev", traceId: "abc" }) as { session: { id: string } };
+    await harness.behavior.callRpc("setHost", { hostId: " host_laptop " });
+    await harness.behavior.callRpc("askAgent", { id: session.id });
+    expect(spawned[0]).toMatchObject({ environment: { type: "host", hostId: "host_laptop", workspace: { type: "personal" } } });
+  }, 30_000);
+
+  it("without a selected host threads get no hostId", async () => {
+    const { harness, spawned, hostCalls } = await setup();
+    const { session } = await harness.behavior.callRpc("runSearch", { env: "dev", traceId: "abc" }) as { session: { id: string } };
+    await harness.behavior.callRpc("askAgent", { id: session.id });
+    expect((spawned[0]?.environment as Record<string, unknown>).hostId).toBeUndefined();
+    expect(hostCalls).toHaveLength(0);
+  }, 30_000);
+
+  it("hosts lists active machines; the selection falls back to the setting and then persists", async () => {
+    const { harness } = await setup({ defaultHostId: " host_vps " });
+    const expectedHosts = [
+      { id: "host_vps", name: "server", connected: true },
+      { id: "host_laptop", name: "LAPTOP", connected: false },
+    ];
+    expect(await harness.behavior.callRpc("hosts", null)).toEqual({ hosts: expectedHosts, hostId: "host_vps" });
+    await harness.behavior.callRpc("setHost", { hostId: "" });
+    expect(await harness.behavior.callRpc("hosts", null)).toEqual({ hosts: expectedHosts, hostId: "" });
+  }, 30_000);
+
+  it("with a selected host MCP calls go through its host entry", async () => {
+    const { harness, hostCalls, calls } = await setup();
+    await harness.behavior.callRpc("setHost", { hostId: "host_laptop" });
+    const envs = await harness.behavior.callRpc("instances", null) as { envs: Array<{ value: string }> };
+    expect(envs.envs.length).toBeGreaterThan(0);
+    const out = await harness.behavior.callRpc("runSearch", { env: "dev", traceId: "abc" }) as { result: { total: number } };
+    expect(out.result.total).toBe(1);
+    expect(hostCalls.every((call) => call.hostId === "host_laptop")).toBe(true);
+    expect(hostCalls.filter((call) => call.method === "callTool").map((call) => (call.input as { tool: string }).tool))
+      .toEqual(expect.arrayContaining(["list_instances", "search_messages"]));
+    expect(calls().some((c) => c.tool === "search_messages")).toBe(true);
+  }, 30_000);
+
+  it("Jaeger calls go through the host entry too", async () => {
+    const { harness, hostCalls } = await setup();
+    await harness.behavior.callRpc("setHost", { hostId: "host_laptop" });
+    await harness.behavior.callRpc("jaegerServices", { env: "dev" });
+    expect(hostCalls.some((call) => (call.input as { key?: string }).key === "jaeger:dev")).toBe(true);
   }, 30_000);
 
   it("askAgent with an empty question uses the default task", async () => {

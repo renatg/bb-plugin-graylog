@@ -12,17 +12,11 @@
 // И HTTP MCP Jaeger выбранного окружения (адреса — lib/jaeger.ts) для поиска трейсов:
 //   jaegerServices / jaegerOperations / jaegerTraces.
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { summarize } from "./lib/logview";
+import { mcpConnection, readMcpConfig, resolveConfigPath } from "./lib/mcp";
+import { hostContract, type McpSource } from "./lib/host-contract";
 import {
   buildLogsPrompt,
   buildQueryTranslationPrompt,
@@ -51,9 +45,11 @@ import {
 import {
   jaegerMcpUrls,
   lookbackSchema,
+  parseEntrySpan,
   parseOperations,
   parseServices,
   parseTraces,
+  type TraceSummary,
   traceSummarySchema,
 } from "./lib/jaeger";
 
@@ -131,6 +127,21 @@ export const rpcContract = defineRpcContract({
     input: z.null(),
     output: z.object({ execution: executionSchema.nullable() }),
   },
+  /**
+   * Машины BB и выбранная: на ней работают MCP-клиенты (Graylog, Jaeger) и запускаются
+   * треды агента. Пустая — сервер плагина, машина по умолчанию.
+   */
+  hosts: {
+    input: z.null(),
+    output: z.object({
+      hosts: z.array(z.object({ id: z.string(), name: z.string(), connected: z.boolean() })),
+      hostId: z.string(),
+    }),
+  },
+  setHost: {
+    input: z.object({ hostId: z.string().trim() }),
+    output: z.object({ hostId: z.string() }),
+  },
   jaegerServices: {
     input: z.object({ env: z.string().min(1) }),
     output: z.object({ services: z.array(z.string()) }),
@@ -199,135 +210,6 @@ export const rpcContract = defineRpcContract({
   },
 });
 
-// ---------- MCP-клиент ----------
-
-const stdioConfigSchema = z.object({
-  type: z.literal("stdio").optional(),
-  command: z.string(),
-  args: z.array(z.string()).default([]),
-  env: z.record(z.string(), z.string()).default({}),
-});
-const httpConfigSchema = z.object({
-  type: z.enum(["http", "sse"]),
-  url: z.string().url(),
-  headers: z.record(z.string(), z.string()).default({}),
-});
-const mcpServerConfigSchema = z.union([httpConfigSchema, stdioConfigSchema]);
-type McpServerConfig = z.infer<typeof mcpServerConfigSchema>;
-
-async function readMcpConfig(path: string, name: string): Promise<McpServerConfig> {
-  const json = JSON.parse(await readFile(path, "utf8")) as {
-    mcpServers?: Record<string, unknown>;
-  };
-  const server = json.mcpServers?.[name];
-  if (!server) throw new Error(`В ${path} нет mcpServers.${name}`);
-  return mcpServerConfigSchema.parse(server);
-}
-
-type McpResult = { content?: Array<{ type: string; text?: string }>; isError?: boolean };
-
-function textOf(result: McpResult): string {
-  return (result.content ?? [])
-    .map((block) => (block.type === "text" ? (block.text ?? "") : ""))
-    .join("");
-}
-
-function transportFor(config: McpServerConfig): Transport {
-  if ("url" in config) {
-    const url = new URL(config.url);
-    const requestInit = { headers: config.headers };
-    return config.type === "sse"
-      ? new SSEClientTransport(url, { requestInit })
-      : new StreamableHTTPClientTransport(url, { requestInit });
-  }
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (typeof value === "string") env[key] = value;
-  }
-  Object.assign(env, config.env);
-  return new StdioClientTransport({
-    command: config.command,
-    args: config.args,
-    env,
-    stderr: "ignore",
-  });
-}
-
-/** Ошибка транспорта, после которой сессию нужно создать заново. */
-function isStaleSession(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err);
-  return /session not found|session.*(expired|terminated)|\b404\b/i.test(message);
-}
-
-/** Ленивое переподключаемое соединение с MCP-сервером. */
-function mcpConnection(
-  serverName: string,
-  loadConfig: () => Promise<McpServerConfig>,
-  log: (msg: string) => void,
-) {
-  let client: Promise<Client> | null = null;
-
-  async function connect(): Promise<Client> {
-    const transport = transportFor(await loadConfig());
-    const next = new Client({ name: "bb-plugin-graylog", version: "0.1.0" });
-    transport.onclose = () => {
-      client = null;
-    };
-    await next.connect(transport);
-    log(`mcp ${serverName} connected`);
-    return next;
-  }
-
-  function getClient(): Promise<Client> {
-    if (!client) {
-      client = connect().catch((err: unknown) => {
-        client = null;
-        throw err;
-      });
-    }
-    return client;
-  }
-
-  /** Сбросить закешированного клиента (например, сессия протухла на сервере). */
-  async function reset(): Promise<void> {
-    const current = client;
-    client = null;
-    if (!current) return;
-    try {
-      await (await current).close();
-    } catch {
-      // уже закрыт или не подключился
-    }
-  }
-
-  return {
-    async callTool(name: string, args: Record<string, unknown>): Promise<string> {
-      let result: McpResult;
-      try {
-        result = (await (await getClient()).callTool({ name, arguments: args })) as McpResult;
-      } catch (err) {
-        // Сервер перезапустился/сессия истекла: переподключаемся и повторяем вызов один раз.
-        if (!isStaleSession(err)) throw err;
-        log(`mcp ${serverName}: сессия устарела, переподключаюсь`);
-        await reset();
-        result = (await (await getClient()).callTool({ name, arguments: args })) as McpResult;
-      }
-      const text = textOf(result);
-      if (result.isError) throw new Error(text || `MCP ${serverName}: ошибка ${name}`);
-      return text;
-    },
-    async close(): Promise<void> {
-      const current = client;
-      client = null;
-      if (!current) return;
-      try {
-        await (await current).close();
-      } catch {
-        // уже закрыт или не подключился
-      }
-    },
-  };
-}
 
 const SEARCH_RANGE_SECONDS = 7 * 24 * 3600;
 /** Размер страницы search_messages. */
@@ -352,6 +234,10 @@ const LOGS_RETENTION_DAYS = 7;
 const LOGS_RETENTION_MS = LOGS_RETENTION_DAYS * 24 * 3600 * 1000;
 /** Проект BB для тредов без проекта. */
 const PERSONAL_PROJECT_ID = "proj_personal";
+/** Ключ kv с выбранной машиной. */
+const HOST_KEY = "host";
+/** Сколько ждать ответа host entry: поиск по Graylog может быть долгим. */
+const HOST_CALL_TIMEOUT_MS = 120_000;
 /** Модель нового треда по умолчанию: opencode — On-Prem (private). */
 export const DEFAULT_EXECUTION = {
   providerId: "acp-opencode",
@@ -401,6 +287,12 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Уровень рассуждений нового треда",
       default: DEFAULT_EXECUTION.reasoningLevel,
     },
+    defaultHostId: {
+      type: "string",
+      label: "Машина нового треда (host ID)",
+      description: "ID машины BB (bb machine list), где запускаются треды агента. Пусто — машина по умолчанию.",
+      default: "",
+    },
   });
   const {
     claudeConfigPath,
@@ -409,6 +301,7 @@ export default async function plugin(bb: BbPluginApi) {
     defaultProviderId,
     defaultModel,
     defaultReasoningLevel,
+    defaultHostId,
   } = await settings.get();
   /** Модель по умолчанию из настроек; null — брать из треда, как BB. */
   const configuredExecution: Execution | null =
@@ -419,34 +312,93 @@ export default async function plugin(bb: BbPluginApi) {
           reasoningLevel: defaultReasoningLevel.trim() || "default",
         }
       : null;
-  const configPath = claudeConfigPath.trim() || join(homedir(), ".claude.json");
+  const configPath = claudeConfigPath.trim();
   const serverName = mcpServerName.trim() || "graylog";
   const jaegerUrls = jaegerMcpUrls(jaegerOverrides);
 
   const log = (msg: string) => bb.log.info(msg);
-  const graylog = mcpConnection(serverName, () => readMcpConfig(configPath, serverName), log);
+
+  /**
+   * Выбранная машина: MCP-клиенты и треды агента работают на ней. Пустая — всё в процессе
+   * сервера плагина. Последний выбор хранится в kv, до первого выбора — настройка плагина.
+   */
+  const storedHost: unknown = await bb.storage.kv.get(HOST_KEY);
+  let selectedHost = typeof storedHost === "string" ? storedHost : defaultHostId.trim();
+  const hostClient = bb.hosts.experimental_client({ contract: hostContract });
+
+  /** Инструмент MCP: на выбранной машине через host entry, иначе — локальное соединение. */
+  function mcpTool(key: string, source: McpSource, local: ReturnType<typeof mcpConnection>) {
+    return {
+      async callTool(tool: string, args: Record<string, unknown>): Promise<string> {
+        if (selectedHost === "") return local.callTool(tool, args);
+        const result = await hostClient.call(
+          "callTool",
+          { key, source, tool, args },
+          { hostId: selectedHost, timeoutMs: HOST_CALL_TIMEOUT_MS },
+        );
+        return result.text;
+      },
+    };
+  }
+
+  const graylogLocal = mcpConnection(serverName, () => readMcpConfig(resolveConfigPath(configPath), serverName), log);
+  const graylog = mcpTool("graylog", { kind: "config", path: configPath, name: serverName }, graylogLocal);
 
   /** Соединения с Jaeger по окружениям, создаются при первом обращении. */
-  const jaegers = new Map<string, ReturnType<typeof mcpConnection>>();
+  const jaegerLocals = new Map<string, ReturnType<typeof mcpConnection>>();
   function jaeger(env: string) {
     const url = jaegerUrls[env];
     if (!url) throw new Error(`Jaeger для окружения «${env}» не настроен`);
-    let connection = jaegers.get(env);
-    if (!connection) {
-      connection = mcpConnection(`jaeger ${env}`, async () => ({ type: "http", url, headers: {} }), log);
-      jaegers.set(env, connection);
+    let local = jaegerLocals.get(env);
+    if (!local) {
+      local = mcpConnection(`jaeger ${env}`, async () => ({ type: "http", url, headers: {} }), log);
+      jaegerLocals.set(env, local);
     }
-    return connection;
+    return mcpTool(`jaeger:${env}`, { kind: "http", url }, local);
   }
   const callTool = graylog.callTool;
 
+  /** Дополнить трейсы без корневого спана именем и сервисом точки входа. */
+  async function nameTraces(env: string, traces: TraceSummary[]): Promise<TraceSummary[]> {
+    return Promise.all(
+      traces.map(async (trace) => {
+        if (trace.rootSpanName !== "") return trace;
+        try {
+          const topology = await jaeger(env).callTool("get_trace_topology", {
+            trace_id: trace.traceId,
+            depth: 1,
+          });
+          return { ...trace, ...parseEntrySpan(topology) };
+        } catch (err) {
+          // Без имени трейс всё равно полезен — список из-за этого не роняем.
+          log(`jaeger ${env}: нет топологии трейса ${trace.traceId}: ${String(err)}`);
+          return trace;
+        }
+      }),
+    );
+  }
+
   /** Адреса Graylog по инстансам: из env MCP-сервера; ошибка чтения — ссылок не будет. */
-  let baseUrls: Record<string, string> = {};
-  try {
-    const config = await readMcpConfig(configPath, serverName);
-    if ("command" in config) baseUrls = graylogBaseUrls(config.env);
-  } catch (err) {
-    log(`Адреса Graylog для permalink не прочитаны: ${err instanceof Error ? err.message : String(err)}`);
+  let baseUrlsCache: Promise<Record<string, string>> | null = null;
+  function graylogUrls(): Promise<Record<string, string>> {
+    baseUrlsCache ??= (async () => {
+      try {
+        if (selectedHost !== "") {
+          const { urls } = await hostClient.call(
+            "graylogUrls",
+            { path: configPath, name: serverName },
+            { hostId: selectedHost, timeoutMs: HOST_CALL_TIMEOUT_MS },
+          );
+          return urls;
+        }
+        const config = await readMcpConfig(resolveConfigPath(configPath), serverName);
+        return "command" in config ? graylogBaseUrls(config.env) : {};
+      } catch (err) {
+        log(`Адреса Graylog для permalink не прочитаны: ${err instanceof Error ? err.message : String(err)}`);
+        return {};
+      }
+    })();
+    return baseUrlsCache;
   }
 
   async function listEnvs(): Promise<string[]> {
@@ -498,7 +450,7 @@ export default async function plugin(bb: BbPluginApi) {
         seen.add(key);
         return true;
       });
-    const baseUrl = baseUrls[target.instance.toLowerCase()];
+    const baseUrl = (await graylogUrls())[target.instance.toLowerCase()];
     const withLinks = rows.map((row) => ({ ...row, permalink: graylogPermalink(baseUrl, row.index, row.id) }));
     const result: SearchResult = {
       total: first.total,
@@ -714,9 +666,14 @@ export default async function plugin(bb: BbPluginApi) {
 
   /** Тред без проекта — как New thread с «No project». */
   function personalThread() {
+    const host = selectedHost;
     return {
       projectId: PERSONAL_PROJECT_ID,
-      environment: { type: "host" as const, workspace: { type: "personal" as const } },
+      environment: {
+        type: "host" as const,
+        ...(host ? { hostId: host } : {}),
+        workspace: { type: "personal" as const },
+      },
     };
   }
 
@@ -743,6 +700,21 @@ export default async function plugin(bb: BbPluginApi) {
         },
       };
     },
+    hosts: async () => {
+      const list = await bb.sdk.hosts.list();
+      return {
+        hosts: list
+          .filter((host) => host.lifecycle.phase === "active")
+          .map((host) => ({ id: host.id, name: host.name, connected: host.status === "connected" })),
+        hostId: selectedHost,
+      };
+    },
+    setHost: async ({ hostId }) => {
+      selectedHost = hostId;
+      await bb.storage.kv.set(HOST_KEY, hostId);
+      baseUrlsCache = null;
+      return { hostId };
+    },
     jaegerServices: async ({ env }) => ({
       services: parseServices(await jaeger(env).callTool("get_services", { limit: JAEGER_LIST_LIMIT })),
     }),
@@ -762,7 +734,8 @@ export default async function plugin(bb: BbPluginApi) {
       };
       if (operation.trim() !== "") args.span_name = operation;
       if (errorsOnly) args.with_errors = true;
-      return { traces: parseTraces(await jaeger(env).callTool("search_traces", args)) };
+      const found = parseTraces(await jaeger(env).callTool("search_traces", args));
+      return { traces: await nameTraces(env, found) };
     },
     runSearch: async ({ env, traceId, method, prompt, traceStart, traceDurationUs, execution }) => {
       const now = Date.now();
@@ -849,6 +822,6 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.onDispose(async () => {
     clearInterval(purgeTimer);
-    await Promise.all([graylog.close(), ...[...jaegers.values()].map((c) => c.close())]);
+    await Promise.all([graylogLocal.close(), ...[...jaegerLocals.values()].map((c) => c.close())]);
   });
 }

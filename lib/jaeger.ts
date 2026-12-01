@@ -128,6 +128,20 @@ export function parseTraces(text: string): TraceSummary[] {
     .sort((a, b) => b.startTime.localeCompare(a.startTime));
 }
 
+/**
+ * get_trace_topology → самый ранний спан, то есть точка входа трейса; null — спанов нет.
+ * Нужен, когда вызывающий передал свой traceparent: родитель входного спана в Jaeger
+ * не попадает, и search_traces не заполняет root_service и root_span_name.
+ */
+export function parseEntrySpan(
+  text: string,
+): Pick<TraceSummary, "rootService" | "rootSpanName"> | null {
+  const [first] = list(obj(text).spans)
+    .filter((s): s is Record<string, unknown> => !!s && typeof s === "object")
+    .sort((a, b) => Date.parse(str(a.start_time)) - Date.parse(str(b.start_time)));
+  return first ? { rootService: str(first.service), rootSpanName: str(first.span_name) } : null;
+}
+
 export function formatDuration(us: number): string {
   if (us < 1000) return `${Math.round(us)} µs`;
   if (us < 1_000_000) return `${(us / 1000).toFixed(1)} ms`;
