@@ -13,7 +13,7 @@ import {
 import { formatDuration, jaegerMcpUrls, jaegerTraceUrl, parseOperations, parseServices, parseTraces } from "../lib/jaeger";
 import { startFakeJaeger } from "./fake-jaeger";
 import {
-  formatMs, formatSize, groupByEnv, levelKind, offsetLabel, prettyBody, serviceColor, shortService, splitAttributes, statusKind,summarize, summaryLine, titleWithoutEnv,
+  formatMs, formatSize, groupByEnv, levelKind, offsetLabel, prettyBody, formatJsonInText, serviceColor, shortService, splitAttributes, statusKind,summarize, summaryLine, titleWithoutEnv,
 } from "../lib/logview";
 
 const disposers: Array<() => Promise<void>> = [];
@@ -200,6 +200,13 @@ describe("parsing request/response logs", () => {
   it("pretty-prints JSON bodies and classifies statuses", () => {
     expect(prettyBody('{"a":1}')).toEqual({ text: '{\n  "a": 1\n}', json: true });
     expect(prettyBody("plain")).toEqual({ text: "plain", json: false });
+    expect(formatJsonInText('Ответ: {"a":"}{","b":[]} за 5 ms')).toEqual({
+      text: 'Ответ:\n{\n  "a": "}{",\n  "b": []\n}\n за 5 ms',
+      json: true,
+    });
+    expect(formatJsonInText("[1] {Body} {oops").json).toBe(false);
+    expect(prettyBody('{"id":12345678901234567890}').text).toContain("12345678901234567890");
+    expect(splitAttributes({ a: '{"x":1}', b: "y" })).toEqual({ inline: [["b", "y"]], blocks: [["a", '{"x":1}']] });
     expect(["200", "302", "404", "500", "x"].map(statusKind)).toEqual(["ok", "redirect", "client", "server", "unknown"]);
     expect(formatSize("abc")).toBe("3 Б");
     expect(formatSize("x".repeat(2048))).toBe("2.0 КБ");

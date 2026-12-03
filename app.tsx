@@ -31,6 +31,8 @@ import {
   summarize,
   splitAttributes,
   summaryLine,
+  formatJsonInText,
+  messageText,
   titleWithoutEnv,
 } from "./lib/logview";
 import { Button } from "@/components/ui/button";
@@ -579,6 +581,7 @@ function LogLine({ row, startMs }: { row: LogRow; startMs: number | null }) {
   const [open, setOpen] = useState(false);
   const kind = levelKind(row.level);
   const summary = summaryLine(row);
+  const message = open ? formatJsonInText(messageText(row)) : null;
   const body = row.body !== "" ? prettyBody(row.body) : null;
   const { inline: attributes, blocks } = splitAttributes(row.attributes);
   return (
@@ -634,7 +637,11 @@ function LogLine({ row, startMs }: { row: LogRow; startMs: number | null }) {
               Копировать всё
             </button>
           </div>
-          <p className="whitespace-pre-wrap break-words text-sm">{summary || row.message}</p>
+          {message?.json ? (
+            <CodeBlock title="Сообщение" text={message.text} />
+          ) : (
+            <p className="whitespace-pre-wrap break-words text-sm">{summary || row.message}</p>
+          )}
           {row.http ? (
             <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 font-mono text-[11px]">
               {row.http.method ? (
@@ -671,7 +678,7 @@ function LogLine({ row, startMs }: { row: LogRow; startMs: number | null }) {
           {blocks.map(([key, value]) => (
             <CodeBlock key={key} title={key} text={prettyBody(value).text} />
           ))}
-          {row.exception !== "" ? <CodeBlock title="Exception" text={row.exception} tone="error" /> : null}
+          {row.exception !== "" ? <CodeBlock title="Exception" text={formatJsonInText(row.exception).text} tone="error" /> : null}
           {attributes.length > 0 ? (
             <details>
               <summary className="cursor-pointer select-none text-[11px] font-medium text-muted-foreground">

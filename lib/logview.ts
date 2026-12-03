@@ -2,30 +2,104 @@
 // HTTP-сведения и тела запросов.
 import { type LogRow, renderTemplate } from "./graylog";
 
-/** Краткая строка сообщения: шаблон с атрибутами, тело заменено на «…». */
-export function summaryLine(row: LogRow): string {
-  const text = row.template
+/** Сообщение целиком: шаблон с атрибутами, тело заменено на «…». */
+export function messageText(row: LogRow): string {
+  return row.template
     ? renderTemplate(row.template, row.attributes).replace(/\{(Body|RequestBody|ResponseBody|Content|Payload)\}/g, "…")
     : row.message;
-  return (text.split(/\r?\n/, 1)[0] ?? "").trim();
 }
 
-/** Тело: JSON красиво с отступами, остальное как есть. */
+/** Краткая строка сообщения: первая строка `messageText`. */
+export function summaryLine(row: LogRow): string {
+  return (messageText(row).split(/\r?\n/, 1)[0] ?? "").trim();
+}
+
+/** Конец скобочной группы, открытой в позиции `start` (индекс после неё), или -1. */
+function groupEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      if (c === "\\") i++;
+      else if (c === '"') inString = false;
+    } else if (c === '"') inString = true;
+    else if (c === "{" || c === "[") depth++;
+    else if ((c === "}" || c === "]") && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+
+/**
+ * Расставить отступы в корректном JSON. Значения переносятся из исходного текста
+ * как есть: через JSON.stringify длинные числовые id потеряли бы точность.
+ */
+function indentJson(json: string): string {
+  const tokens = json.match(/"(?:\\.|[^"\\])*"|[{}[\]:,]|[^\s{}[\]:,"]+/g) ?? [];
+  let out = "";
+  let depth = 0;
+  const newline = () => "\n" + "  ".repeat(depth);
+  tokens.forEach((token, i) => {
+    if (token === "{" || token === "[") {
+      depth++;
+      const next = tokens[i + 1];
+      out += next === "}" || next === "]" ? token : token + newline();
+    } else if (token === "}" || token === "]") {
+      depth--;
+      const previous = tokens[i - 1];
+      out += previous === "{" || previous === "[" ? token : newline() + token;
+    } else if (token === ",") out += token + newline();
+    else out += token === ":" ? ": " : token;
+  });
+  return out;
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Внутри текста форматируем только объекты и массивы объектов: «[1]» не трогаем. */
+function worthFormatting(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(worthFormatting);
+  return typeof value === "object" && value !== null && Object.keys(value).length > 0;
+}
+
+/** Отформатировать все JSON-фрагменты в тексте, каждый — с новой строки. */
+export function formatJsonInText(text: string): { text: string; json: boolean } {
+  let out = "";
+  let copied = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== "{" && text[i] !== "[") continue;
+    const end = groupEnd(text, i);
+    if (end < 0) continue;
+    const fragment = text.slice(i, end);
+    if (!worthFormatting(parseJson(fragment))) continue;
+    const before = (out + text.slice(copied, i)).replace(/[ \t]+$/, "");
+    out = before + (before === "" || before.endsWith("\n") ? "" : "\n") + indentJson(fragment);
+    copied = end;
+    const rest = text.slice(end);
+    if (rest !== "" && !/^\r?\n/.test(rest)) out += "\n";
+    i = end - 1;
+  }
+  return copied === 0 ? { text, json: false } : { text: out + text.slice(copied), json: true };
+}
+
+/** Тело: JSON (целиком или фрагментами) с отступами, остальное как есть. */
 export function prettyBody(body: string): { text: string; json: boolean } {
   const trimmed = body.trim();
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    try {
-      return { text: JSON.stringify(JSON.parse(trimmed), null, 2), json: true };
-    } catch {
-      // не JSON — показываем как есть
-    }
+  if ((trimmed.startsWith("{") || trimmed.startsWith("[")) && parseJson(trimmed) !== undefined) {
+    return { text: indentJson(trimmed), json: true };
   }
-  return { text: body, json: false };
+  return formatJsonInText(body);
 }
 
 /**
  * Непустые атрибуты: однострочные — для таблицы, многострочные (дампы запросов,
- * стеки) — для отдельных блоков с сохранением переносов.
+ * стеки) и с JSON — для отдельных блоков с сохранением переносов.
  */
 export function splitAttributes(attributes: Record<string, string>): {
   inline: Array<[string, string]>;
@@ -35,7 +109,7 @@ export function splitAttributes(attributes: Record<string, string>): {
   const blocks: Array<[string, string]> = [];
   for (const entry of Object.entries(attributes)) {
     if (entry[1] === "") continue;
-    (entry[1].trim().includes("\n") ? blocks : inline).push(entry);
+    (entry[1].trim().includes("\n") || formatJsonInText(entry[1]).json ? blocks : inline).push(entry);
   }
   return { inline, blocks };
 }
